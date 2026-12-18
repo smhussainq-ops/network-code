@@ -882,6 +882,34 @@ def _require_confirmed_rca_provenance(request: RcaRemediationProposalRequest) ->
             )
 
 
+def _catalog_review_target(request, store, org_id, active):
+    """Recheck the signed catalog identity. Inventory is not approved intent."""
+    target = request.target_device.strip()
+    binding = request.evidence_contract.get("catalog_review")
+    proposed = request.proposed_intent
+    row = store.resolve_device(org_id, target) if target else None
+    if (not row or not isinstance(binding, dict) or not _is_agent_review_draft(request)
+            or request.model_revision_id.strip() or request.evidence_contract.get("model_revision_id") != ""
+            or request.evidence_contract.get("agent_evidence_backed") is not True
+            or request.evidence_contract.get("sufficient_for_execution") is not False
+            or proposed.get("targets") != {"device_ids": [target]}):
+        raise HTTPException(status_code=409, detail="A catalog review requires one signed, non-executable target.")
+    current = {k: str(row.get(k) or "").strip() for k in ("canonical_id", "runner_id", "site", "platform")}
+    if (current != binding or current["canonical_id"] != target or proposed.get("site") != current["site"]
+            or any(v.lower() in {"", "unknown", "unassigned", "unspecified"} for v in current.values())):
+        raise HTTPException(status_code=409, detail="The connector inventory changed. Review the exact target again.")
+    if active:
+        sites = (active.get("model") or {}).get("sites") or {}
+        matches = [site for site, data in sites.items() if target in (data.get("devices") or {})]
+        if (active.get("status") != "active" or not active.get("revision_id")
+                or matches != [current["site"]]):
+            raise HTTPException(status_code=409, detail="The approved site does not uniquely identify this device.")
+        platform = sites[matches[0]]["devices"][target].get("platform")
+        if not platform or platform.lower() != current["platform"].lower():
+            raise HTTPException(status_code=409, detail="The model and connector disagree on target platform.")
+    return current["platform"].lower()
+
+
 def _require_agent_recommendation_evidence(
     request: RcaRemediationProposalRequest,
     *,
@@ -1062,7 +1090,7 @@ def _require_agent_recommendation_evidence(
     revision_id = request.model_revision_id.strip()
     if (
         not environment_id
-        or not revision_id
+        or (not revision_id and "catalog_review" not in proof)
         or str(proof.get("environment_id") or "").strip() != environment_id
         or str(proof.get("model_revision_id") or "").strip() != revision_id
     ):
@@ -1104,6 +1132,8 @@ def _require_agent_recommendation_evidence(
         )
 
     active = NetworkModelRepository(store).active_revision(org_id, environment_id)
+    if "catalog_review" in proof:
+        return _catalog_review_target(request, store, org_id, active)
     if (
         not active
         or active.get("status") != "active"
@@ -1453,6 +1483,8 @@ def _existing_agent_recommendation_change(
         if (
             str(result.get("incident_id") or "").strip()
             == request.incident_id.strip()
+            and all(proof.get(key) == request.evidence_contract.get(key)
+                    for key in ("org_id", "environment_id", "model_revision_id", "catalog_review"))
             and hmac.compare_digest(
                 str(proof.get("recommendation_fingerprint") or "").strip(),
                 fingerprint,
@@ -7641,7 +7673,8 @@ def api_change_from_rca(request: RcaRemediationProposalRequest, http_request: Re
     requested_by = request.requested_by.strip() or "rez-rca"
     environment_id = request.environment_id.strip()
     model_revision_id = request.model_revision_id.strip()
-    if bool(environment_id) != bool(model_revision_id):
+    catalog_review = _is_agent_review_draft(request) and "catalog_review" in request.evidence_contract
+    if bool(environment_id) != bool(model_revision_id) and not catalog_review:
         raise HTTPException(
             status_code=400,
             detail="environment_id and model_revision_id must be supplied together.",
@@ -8042,6 +8075,16 @@ def api_complete_rca_draft(
     )
 
     proposed_intent = _safe_proposal_dict(request.proposed_intent)
+    approved_revision = original.model_revision_id
+    if "catalog_review" in original.evidence_contract:
+        active = NetworkModelRepository(store).active_revision(principal.org_id, original.environment_id)
+        if not active:
+            raise HTTPException(status_code=409, detail="Review and approve the current site baseline first.")
+        _catalog_review_target(original, store, principal.org_id, active)
+        if (proposed_intent.get("site") != original.proposed_intent.get("site")
+                or proposed_intent.get("targets") != original.proposed_intent.get("targets")):
+            raise HTTPException(status_code=409, detail="Engineer completion must retain the site and device.")
+        approved_revision = active["revision_id"]
     change_type = str(proposed_intent.get("change_type") or "").strip()
     if change_type not in _RCA_ALLOWED_CHANGE_TYPES:
         raise HTTPException(
@@ -8054,6 +8097,7 @@ def api_complete_rca_draft(
     completed_payload = original.model_dump(mode="json")
     completed_payload.update(
         {
+            "model_revision_id": approved_revision,
             "draft_mode": "executable",
             "suggested_pack": change_type,
             "proposed_intent": proposed_intent,
