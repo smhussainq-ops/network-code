@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal
 
+from netcode.acl_evidence import check_render, section_command, section_state
 from netcode.adapters.execution import ExecutionAdapter, ExecutionAdapterMetadata
 from netcode.adapters.registry import AdapterRegistry
 from netcode.change_types import redistribution_items, spec_for
@@ -413,6 +414,11 @@ class AristaEOSLabAdapter(ExecutionAdapter):
             elif isinstance(intent, CustomConfigIntent):
                 current = self.show("show running-config")
                 rollback_state = _capture_custom_config_state(self.device, current)
+            elif isinstance(intent, AclRuleIntent):
+                try:
+                    rollback_state = self._acl_preflight(intent, render, "dry-run")
+                except ValueError as exc:
+                    return LabResult("fail", "dry-run", self.device.id, str(exc), evidence={"write_started": False})
             result = self.config_session(render.config, "dry-run")
             if rollback_state is not None:
                 result.evidence["rollback_state"] = rollback_state
@@ -479,6 +485,11 @@ class AristaEOSLabAdapter(ExecutionAdapter):
                         message="Running configuration changed after the approved dry-run; re-run validation before applying.",
                         evidence={"write_started": False, "approved_pre_change_state": rollback_state},
                     )
+            elif isinstance(intent, AclRuleIntent):
+                try:
+                    rollback_state = self._acl_preflight(intent, render, "apply")
+                except ValueError as exc:
+                    return LabResult("fail", "apply", self.device.id, str(exc), evidence={"write_started": False})
             session = self.config_session(render.config, "apply")
             if session.status != "pass":
                 if rollback_state is not None:
@@ -541,6 +552,12 @@ class AristaEOSLabAdapter(ExecutionAdapter):
                     )
                 current = self.show("show running-config | include ntp server")
                 rollback = _ntp_restore_config(current, rollback_state)
+            elif isinstance(intent, AclRuleIntent):
+                try:
+                    self._acl_preflight(intent, render, "rollback")
+                except ValueError as exc:
+                    return LabResult("fail", "rollback", self.device.id, str(exc), evidence={"write_started": False})
+                rollback = rollback_config(intent)
             else:
                 rollback = rollback_config(intent)
             if not rollback.strip():
@@ -944,16 +961,42 @@ class AristaEOSLabAdapter(ExecutionAdapter):
             evidence={"commands": commands, "boundaries": boundaries},
         )
 
+    def _acl_preflight(self, intent: AclRuleIntent, render, action: str) -> dict[str, object]:
+        check_render(intent.acl, render.config)
+        output = self.show(section_command(intent.acl))
+        fingerprint = section_state(intent.acl, output, present=action == "rollback")
+        state = {
+            "schema": "netcode.acl-add.v1",
+            "device_id": self.device.id,
+            "section": fingerprint,
+            "render": hashlib.sha256(render.config.encode()).hexdigest(),
+        }
+        if action != "dry-run":
+            key = "rollback_state" if action == "rollback" else "approved_pre_change_state"
+            if self.operation_context.get(key) != state:
+                raise ValueError("ACL evidence is missing or changed since review. Recheck the device and rule.")
+        return state
+
     def _verify_acl(self, intent: AclRuleIntent, present: bool) -> LabResult:
-        command = f"show running-config | section ip access-list {intent.acl.name}"
+        try:
+            command = section_command(intent.acl)
+        except ValueError as exc:
+            return LabResult("fail", "verify" if present else "verify_rollback", self.device.id, str(exc))
         output = self.show(command)
-        line_seen = re.search(rf"(?m)^\s*{intent.acl.sequence}\s+{intent.acl.action}\s+{intent.acl.protocol}\s+", output) is not None
-        seen = line_seen if present else not line_seen
+        try:
+            fingerprint = section_state(intent.acl, output, present=present)
+            key = "approved_pre_change_state" if present else "rollback_state"
+            reviewed = self.operation_context.get(key)
+            if reviewed is not None and (not isinstance(reviewed, dict) or reviewed.get("section") != fingerprint):
+                raise ValueError("Other ACL entries differ from the reviewed state.")
+        except ValueError as exc:
+            return LabResult("fail", "verify" if present else "verify_rollback", self.device.id,
+                             str(exc), evidence={"commands": {command: output}})
         return LabResult(
-            status="pass" if seen else "fail",
+            status="pass",
             action="verify" if present else "verify_rollback",
             device_id=self.device.id,
-            message=f"ACL {intent.acl.name} sequence {intent.acl.sequence} {'matches' if seen else 'does not match'} expected state.",
+            message=f"ACL {intent.acl.name} sequence {intent.acl.sequence} {'matches the reviewed rule' if present else 'is absent'}.",
             evidence={"commands": {command: output}},
         )
 

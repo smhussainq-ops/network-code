@@ -14,10 +14,12 @@ audited on its own.
 from __future__ import annotations
 
 import io
+import re
 from typing import Any
 
 import yaml
 
+from netcode.acl_evidence import check_render
 from netcode.change_types import redistribution_items, spec_for
 from netcode.config_policy import prohibited_custom_config_lines
 from netcode.models import Intent, RenderResult
@@ -111,6 +113,11 @@ def local_policy_gate(
     key = f"{change_type}_allowed_prefixes"
     allowed_list = local_scope.get(key) or payload_scope.get(key) or spec.allow_prefixes
     allowed = tuple(allowed_list)
+    if change_type == "acl_rule":
+        try:
+            check_render(intent.acl, render.config)
+        except ValueError as exc:
+            return {"ok": False, "message": str(exc), "blocked_lines": [], "unexpected_lines": []}
 
     # Blocked fragments: hardcoded floor ∪ local ∪ payload (union = strictly safer).
     immutable_blocked = {frag.lower() for frag in _ALWAYS_BLOCKED}
@@ -141,7 +148,11 @@ def local_policy_gate(
         if any(fragment in lower for fragment in blocked):
             blocked_lines.append(line)
         if allowed and not line.startswith(allowed):
-            unexpected_lines.append(line)
+            # Match the registry's numbered form without overriding a local deny-only policy.
+            numbered = any(re.match(pattern, line) for pattern in spec.allow_patterns)
+            unnumbered = re.sub(r"^(\s+)\d+\s+", r"\1", line, count=1)
+            if not numbered or not unnumbered.startswith(allowed):
+                unexpected_lines.append(line)
         if exact_redistribution_lines and lower not in exact_redistribution_lines:
             unexpected_lines.append(line)
 

@@ -100,7 +100,7 @@ from netcode.fleet import (
 from netcode.gitops import gitops_plan
 from netcode.inventory import Inventory
 from netcode.intent_utils import lab_write_supported, plan_metadata, production_write_supported, rollback_config
-from netcode.jobs import JobRunner, execution_mode, runner_pool
+from netcode.jobs import JobRunner, execution_mode, reviewed_target, runner_pool
 from netcode.lab import AristaEOSLabAdapter, lab_status, run_arista_end_to_end, run_lab_action
 from netcode.legal import privacy_notice_url, software_agreement
 from netcode.auth import (
@@ -6574,6 +6574,15 @@ def _persist_intent_verification(
 @app.post("/api/verify/intent")
 def api_verify_intent(request: IntentPathRequest, http_request: Request) -> dict[str, object]:
     p = paths()
+    if request.change_id:
+        try:
+            change = PlatformStore(p).get_change(request.change_id)
+            target = reviewed_target(
+                change, _request_principal(http_request).org_id, Path(request.intent_path), request.device_id
+            )
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail="Verification must match the reviewed change.") from exc
+        request = request.model_copy(update={"device_id": target})
     if execution_mode() == "runner":
         intent_yaml = Path(request.intent_path).read_text(encoding="utf-8")
         payload = {

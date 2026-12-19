@@ -26,7 +26,7 @@ from netcode.network_model_lifecycle import (
 from netcode.network_model_store import NetworkModelRepository
 from netcode.paths import WorkspacePaths
 from netcode.rendering import render_intent
-from netcode.store import DEFAULT_ORG_ID, PlatformStore, record_to_dict
+from netcode.store import DEFAULT_ORG_ID, ChangeRecord, PlatformStore, record_to_dict
 from netcode.ui_config import configured_inventory_path, configured_policy_path
 from netcode.workflow import require_action_allowed, state_after_lab_action
 from netcode.yamlio import read_yaml
@@ -64,6 +64,16 @@ def intrinsic_approval_required(intent_path: Path) -> bool:
 
 def runner_pool() -> str:
     return os.environ.get("NETCODE_RUNNER_POOL", "store-lab").strip() or "store-lab"
+
+
+def reviewed_target(change: ChangeRecord, org_id: str, intent_path: Path, device_id: str | None) -> str | None:
+    if change.org_id != org_id:
+        raise ValueError("Change does not belong to the requesting organization")
+    if Path(change.intent_path).resolve() != intent_path.resolve():
+        raise ValueError("Intent path differs from the reviewed change.")
+    if device_id and device_id != change.device_id:
+        raise ValueError("Target device differs from the reviewed change.")
+    return change.device_id
 
 
 class JobRunner:
@@ -124,8 +134,7 @@ class JobRunner:
             if change_id
             else self.store.get_or_create_change(intent_path, device_id, org_id=org_id)
         )
-        if change.org_id != org_id:
-            raise ValueError("Change does not belong to the requesting organization")
+        device_id = reviewed_target(change, org_id, intent_path, device_id)
         if action in {"apply", "rollback"}:
             require_production_writes(org_id=change.org_id)
         intrinsic_gate = intrinsic_approval_required(intent_path)
@@ -422,13 +431,13 @@ class JobRunner:
         action: str,
         change_type: str,
     ) -> dict[str, object]:
-        if change_type not in {"ntp_standardize", "custom_config"}:
+        if change_type not in {"ntp_standardize", "custom_config", "acl_rule"}:
             return {}
         source_action = (
             "dry-run"
             if action == "apply"
             else "apply"
-            if action == "rollback" and change_type == "ntp_standardize"
+            if action == "rollback" and change_type in {"ntp_standardize", "acl_rule"}
             else ""
         )
         if not source_action:

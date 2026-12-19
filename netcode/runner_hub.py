@@ -849,6 +849,9 @@ def submit_job_result(
         str(result.get("message", "")),
         {"job_id": job.id, "status": status, "runner_id": runner.id, "signature_valid": True},
     )
+    # Only the change record receives the server's model reconciliation. The job
+    # must retain the exact signed connector response for idempotent receipts.
+    signed_result = result
     model_error = ""
     if transition_action == "rollback" and passed:
         try:
@@ -887,7 +890,7 @@ def submit_job_result(
                 "Device rollback passed, but the Network Model checkpoint failed.",
                 result["network_model_rollback"],
             )
-    final_job = store.update_job(job.id, status, str(result.get("message", "")), result)
+    final_job = store.update_job(job.id, status, str(signed_result.get("message", "")), signed_result)
     store.record_job_signature(job.id, signature)
     store.touch_runner(runner.id, status="online")
     return {

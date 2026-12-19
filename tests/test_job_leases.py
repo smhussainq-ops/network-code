@@ -503,6 +503,36 @@ def test_duplicate_signed_result_is_acknowledged_without_second_transition(tmp_p
     assert store.get_job(job.id).status == "completed"
 
 
+@pytest.mark.parametrize("model_failure", [False, True])
+def test_rollback_receipt_replay_preserves_exact_signed_result(tmp_path, monkeypatch, model_failure):
+    from netcode import runner_hub
+
+    store = _store(tmp_path)
+    runner = _runner(store)
+    change = _change(store, tmp_path)
+    job = store.queue_job(change.id, "lab_rollback", runner.pool, {"action": "rollback", "device": {"id": "edge-1"}})
+    claimed = store.claim_next_job(DEFAULT_ORG_ID, runner.pool, runner.id)
+    assert claimed and claimed.lease_token
+    if model_failure:
+        def fail_model(*args, **kwargs):
+            raise ValueError("model checkpoint unavailable")
+
+        monkeypatch.setattr(runner_hub, "rollback_change_candidates", fail_model)
+    result = {"status": "pass", "message": "restored"}
+    signature = sign_result(f"{runner.name}-hmac", result)
+
+    def report(payload):
+        return submit_job_result(store, runner, job.id, payload, signature, claimed.lease_token)
+
+    assert report(result)["ok"]
+    assert store.get_job(job.id).result == result
+    assert store.get_change(change.id).result["network_model_rollback"]["ok"] is not model_failure
+    events = store.list_workflow_events(change.id)
+    assert report(result)["replayed"]
+    assert not report({**result, "message": "changed"})["ok"]
+    assert store.list_workflow_events(change.id) == events
+
+
 def test_connector_renews_claim_in_background_during_blocking_work(monkeypatch) -> None:
     calls: list[tuple[str, dict, str | None]] = []
 
