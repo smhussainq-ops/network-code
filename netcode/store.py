@@ -1229,6 +1229,16 @@ class PlatformStore:
         total = int(count_row["total"]) if count_row else 0
         return [self._change(row) for row in rows], total
 
+    def latest_change_job(self, org_id: str, change_id: str, action: str) -> JobRecord | None:
+        """Find the actual last attempt, regardless of other traffic on this tenant."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE org_id = ? AND change_id = ? AND action = ? "
+                "ORDER BY created_at DESC, id DESC LIMIT 1",
+                (org_id, change_id, action),
+            ).fetchone()
+        return self._job(row) if row is not None else None
+
     def list_jobs(self, limit: int = 50, org_id: str | None = None) -> list[JobRecord]:
         with self._connect() as conn:
             if org_id is None:

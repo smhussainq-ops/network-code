@@ -100,7 +100,7 @@ from netcode.fleet import (
 from netcode.gitops import gitops_plan
 from netcode.inventory import Inventory
 from netcode.intent_utils import lab_write_supported, plan_metadata, production_write_supported, rollback_config
-from netcode.jobs import JobRunner, execution_mode, reviewed_target, runner_pool
+from netcode.jobs import JobRunner, execution_mode, reviewed_target, runner_pool, verification_target
 from netcode.lab import AristaEOSLabAdapter, lab_status, run_arista_end_to_end, run_lab_action
 from netcode.legal import privacy_notice_url, software_agreement
 from netcode.auth import (
@@ -6591,7 +6591,12 @@ def api_verify_intent(request: IntentPathRequest, http_request: Request) -> dict
             "present": True,
             "_progress_change_id": request.change_id,
         }
-        result = _runner_read(p, "verify", payload, _request_principal(http_request).org_id)
+        try:
+            assigned = verification_target(PlatformStore(p), change, payload) if request.change_id else None
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        route = {"target_runner_id": assigned} if assigned else {}
+        result = _runner_read(p, "verify", payload, _request_principal(http_request).org_id, **route)
         verification = dict(result.get("verification") or result)
         verification.setdefault("ok", result.get("ok"))
         model_lifecycle = _persist_intent_verification(

@@ -294,7 +294,8 @@ def test_drift_status_collapse():
 # ── Approval gate ────────────────────────────────────────────────────────────
 
 def test_apply_blocked_until_approved_when_approval_required(tmp_path: Path, monkeypatch):
-    from netcode.jobs import JobRunner
+    from netcode.jobs import JobRunner, runner_pool
+    from netcode.runner_hub import poll_for_job, sign_result, submit_job_result
     paths = _fleet_workspace(tmp_path, device_count=1)
     monkeypatch.setenv("NETCODE_REQUIRE_APPROVAL", "1")
     monkeypatch.setenv("NETCODE_EXECUTION", "runner")  # queue path: no device I/O
@@ -302,8 +303,15 @@ def test_apply_blocked_until_approved_when_approval_required(tmp_path: Path, mon
     target = rollout["waves"][0]["targets"][0]
     store = PlatformStore(paths)
     change = store.get_change(target["change_id"])
-    # simulate the proven state
-    store.record_workflow_event(change.id, "dry-run", change.workflow_state, "dry_run_passed", "proof", {})
+    # Queue the real plan; only the connector's EOS response is simulated.
+    runner = store.create_runner("offline", runner_pool(), "fixture", "fixture")
+    attempt = JobRunner(paths).run_lab_action(Path(target["intent_path"]), "dry-run", target["device_id"], change.id)
+    assert attempt["queued"]
+    dry = poll_for_job(store, runner, wait_seconds=0)
+    assert dry and dry.id == attempt["job"]["id"]
+    reply = {"status": "pass", "action": "dry-run", "message": "simulated diff"}
+    receipt = submit_job_result(store, runner, dry.id, reply, sign_result("fixture", reply), dry.lease_token)
+    assert receipt["workflow_state"] == "dry_run_passed"
     blocked = JobRunner(paths).run_lab_action(Path(target["intent_path"]), "apply", target["device_id"], change.id)
     assert blocked["ok"] is False
     assert blocked["result"]["approval_required"] is True
@@ -311,6 +319,7 @@ def test_apply_blocked_until_approved_when_approval_required(tmp_path: Path, mon
     store.record_workflow_event(change.id, "approve", "dry_run_passed", "approved", "Approved by reviewer.", {})
     queued = JobRunner(paths).run_lab_action(Path(target["intent_path"]), "apply", target["device_id"], change.id)
     assert queued["ok"] is True and queued["queued"] is True
+    assert store.get_job(queued["job"]["id"]).target_runner_id == runner.id
 
 
 def test_rollout_approval_requester_cannot_self_approve(tmp_path: Path, monkeypatch):

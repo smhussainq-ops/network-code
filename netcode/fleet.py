@@ -24,7 +24,7 @@ from typing import Any, Callable
 from netcode.drift import aggregate_device_vlans
 from netcode.diagnostics_handoff import attach_verification_handoff
 from netcode.inventory import Inventory
-from netcode.jobs import JobRunner, execution_mode, runner_pool
+from netcode.jobs import JobRunner, execution_mode, runner_pool, verification_target
 from netcode.models import load_intent
 from netcode.orchestrator import create_desired_state_intent, run_static_pipeline
 from netcode.adapters.registry import AdapterRegistry
@@ -768,11 +768,27 @@ def _read_and_wait(
     change_id: str | None = None,
     device_id: str = "",
 ) -> dict[str, Any]:
+    assigned = None
+    pool = runner_pool()
+    if change_id and action == "verify":
+        try:
+            change = store.get_change(change_id)
+            if change.org_id != org_id or (change.device_id and change.device_id != device_id):
+                return {"ok": False, "error": "Verification does not match the reviewed device."}
+            assigned = verification_target(store, change, payload)
+            if assigned:
+                connector = store.get_runner(assigned)
+                if connector.org_id != org_id:
+                    return {"ok": False, "error": "Verification does not match the reviewed connector."}
+                pool = connector.pool
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
     job = store.create_read_job(
         org_id,
-        runner_pool(),
+        pool,
         action,
         payload,
+        target_runner_id=assigned,
         change_id=change_id or "__read__",
     )
     if change_id:

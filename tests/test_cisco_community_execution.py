@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -206,14 +205,12 @@ def test_newer_failed_dry_run_invalidates_older_successful_evidence(tmp_path: Pa
     paths = _workspace(tmp_path)
     runner = JobRunner(paths, store=PlatformStore(paths))
     state = {"schema": "netcode.ntp-pre-change.v1"}
-    runner.store.list_jobs = lambda **_kwargs: [  # type: ignore[method-assign]
-        SimpleNamespace(change_id="chg-1", action="lab_dry-run", status="failed", result={}),
-        SimpleNamespace(
-            change_id="chg-1",
-            action="lab_dry-run",
-            status="completed",
-            result={"evidence": {"rollback_state": state}},
-        ),
-    ]
-
-    assert runner._ntp_state_from_job("chg-1", "dry-run", "org-1") is None
+    change = runner.store.create_change(tmp_path / "one.yaml", "switch", org_id="org-1")
+    good = runner.store.create_job(change.id, "lab_dry-run")
+    runner.store.update_job(good.id, "completed", "ok", {"evidence": {"rollback_state": state}})
+    assert runner._ntp_state_from_job(change.id, "dry-run", "org-1") == state
+    assert runner._ntp_state_from_job(change.id, "dry-run", "unrelated") is None
+    failed = runner.store.create_job(change.id, "lab_dry-run")
+    assert runner._ntp_state_from_job(change.id, "dry-run", "org-1") is None
+    runner.store.update_job(failed.id, "failed", "not proven", {})
+    assert runner._ntp_state_from_job(change.id, "dry-run", "org-1") is None

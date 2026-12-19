@@ -12,12 +12,14 @@ import os
 import uuid
 from pathlib import Path
 
+import yaml
+
 from netcode.inventory import Inventory
 from netcode.adapters.registry import AdapterRegistry
 from netcode.firewall_managers import ManagerJobRequest, WRITE_ACTIONS
 from netcode.entitlements import require_production_writes
 from netcode.lab import run_arista_end_to_end, run_lab_action
-from netcode.models import load_intent
+from netcode.models import load_intent, load_intent_data
 from netcode.network_model import NetworkModelError
 from netcode.network_model_lifecycle import (
     assert_change_model_rollback_is_current,
@@ -74,6 +76,23 @@ def reviewed_target(change: ChangeRecord, org_id: str, intent_path: Path, device
     if device_id and device_id != change.device_id:
         raise ValueError("Target device differs from the reviewed change.")
     return change.device_id
+
+
+def verification_target(store: PlatformStore, change: ChangeRecord, payload: dict) -> str | None:
+    """Keep standalone prechecks usable. After a push, verify the exact applied plan."""
+    applied = store.latest_change_job(change.org_id, change.id, "lab_apply")
+    if applied is None:
+        return None
+    prior = applied.payload or {}
+    if (applied.status != "completed" or not applied.signature or not applied.claimed_by
+            or prior.get("intent_yaml") != payload.get("intent_yaml")):
+        raise ValueError("Cannot verify a different plan or an incomplete apply.")
+    device = prior.get("device")
+    if not isinstance(device, dict) or not device.get("id"):
+        raise ValueError("The applied device could not be established.")
+    payload["applied_device"] = device
+    payload["device_id"] = device["id"]
+    return applied.claimed_by
 
 
 class JobRunner:
@@ -403,21 +422,12 @@ class JobRunner:
         }
 
     def _reviewed_state_from_job(self, change_id: str, action: str, org_id: str) -> dict[str, object] | None:
-        expected_action = f"lab_{action}"
-        for job in self.store.list_jobs(limit=500, org_id=org_id):
-            if job.change_id != change_id or job.action != expected_action:
-                continue
-            # Only the newest attempt can authorize the next write. A newer
-            # failed or incomplete attempt must not fall back to stale proof.
-            if job.status != "completed":
-                return None
-            result = job.result if isinstance(job.result, dict) else {}
-            evidence = result.get("evidence") if isinstance(result.get("evidence"), dict) else {}
-            state = evidence.get("rollback_state")
-            if isinstance(state, dict):
-                return dict(state)
+        job = self.store.latest_change_job(org_id, change_id, f"lab_{action}")
+        if not job or job.status != "completed" or not isinstance(job.result, dict):
             return None
-        return None
+        evidence = job.result.get("evidence")
+        state = evidence.get("rollback_state") if isinstance(evidence, dict) else None
+        return dict(state) if isinstance(state, dict) else None
 
     def _ntp_state_from_job(self, change_id: str, action: str, org_id: str) -> dict[str, object] | None:
         """Compatibility wrapper for existing NTP workflow callers/tests."""
@@ -466,7 +476,12 @@ class JobRunner:
         public catalog are routed back to that exact runner, rather than merely
         to any connector that happens to share its pool.
         """
-        intent = load_intent(intent_path)
+        # Render and dispatch from the same read, never a later version at this path.
+        intent_yaml = intent_path.read_text(encoding="utf-8")
+        data = yaml.safe_load(intent_yaml)
+        if not isinstance(data, dict):
+            raise ValueError("Expected an intent mapping.")
+        intent = load_intent_data(data)
         inventory = Inventory(configured_inventory_path(self.paths))
         requested_id = str(device_id or "").strip()
         if not requested_id and intent.targets.device_ids:
@@ -526,11 +541,22 @@ class JobRunner:
             "action": action,
             "change_id": change_id,
             "device": public_device,
-            "intent_yaml": intent_path.read_text(encoding="utf-8"),
+            "intent_yaml": intent_yaml,
             "rendered_config": render.config,
             "policy_yaml": policy_path.read_text(encoding="utf-8") if policy_path.exists() else "",
             **operation_context,
         }
+        if action in {"apply", "rollback"}:
+            previous = "lab_dry-run" if action == "apply" else "lab_apply"
+            proof = self.store.latest_change_job(org_id, change_id, previous)
+            if not proof or proof.status != "completed" or not proof.payload or not proof.signature or not proof.claimed_by:
+                raise ValueError("No completed runner job for this reviewed change.")
+            if any(proof.payload.get(key) != payload[key] for key in ("device", "intent_yaml", "rendered_config")):
+                raise ValueError("Target or commands differ from the reviewed plan. Review the original job before proceeding.")
+            prior_runner = proof.claimed_by
+            if pool != proof.pool or (target_runner_id and target_runner_id != prior_runner):
+                raise ValueError("Connector differs from the reviewed plan.")
+            target_runner_id = prior_runner
         return payload, pool, target_runner_id
 
     def _runner_payload(self, intent_path: Path, action: str, device_id: str | None, change_id: str) -> dict[str, object]:
