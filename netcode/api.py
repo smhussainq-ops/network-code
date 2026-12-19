@@ -4506,7 +4506,16 @@ def api_runner_inventory_sync(
         [str(item.get("id") or "") for item in public],
         replace_runner_id=runner.id if request.replace else None,
     )
-    synced = store.sync_runner_devices(runner, public, revision=request.revision.strip(), replace=request.replace)
+    preserve = os.environ.get("NETCODE_PRESERVE_RECONNECT_CATALOG") == "1"
+    try:
+        synced = store.sync_runner_devices(
+            runner, public, revision=request.revision.strip(), replace=request.replace,
+            preserve_existing=preserve,
+        )
+    except ValueError as exc:
+        if not preserve:
+            raise
+        raise HTTPException(status_code=409, detail="Inventory differs; current catalog retained for review.") from exc
     return {"ok": True, "runner_id": runner.id, "pool": runner.pool, **synced}
 
 
