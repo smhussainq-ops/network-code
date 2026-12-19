@@ -37,6 +37,21 @@ ENTRY = "30 permit tcp 192.0.2.8/32 192.0.2.9/32 eq 443"
 DENY = "40 deny tcp 192.0.2.8/32 192.0.2.9/32"
 ACL = "ip access-list Finance"
 
+
+def test_runtime_bound_to_selected_rez():
+    from netcode.adapters.rez import RezAdapterBridge
+
+    bridge = RezAdapterBridge()
+    assert bridge.root.resolve() == REZ
+    drivers = bridge.driver_map()
+    assert {"arista_eos", "cisco_ios"} <= drivers.keys(), bridge.health()["error"]
+    assert Path(bridge._configured_reader.__code__.co_filename).resolve() == REZ / "drivers/configured_state.py"
+    assert all(
+        Path(sys.modules[cls.__module__].__file__).resolve().parent == REZ / "drivers"
+        for cls in drivers.values()
+    )
+
+
 def activate(paths,store,org,env,row):
     repo=NetworkModelRepository(store)
     device=row["id"]
