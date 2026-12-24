@@ -1724,9 +1724,13 @@ def _execute_rez_ssh_command(payload: dict[str, Any]) -> dict[str, Any]:
             pass
         if _netmiko_device_type(device.platform) in {"arista_eos", "cisco_ios", "cisco_xe", "cisco_nxos"}:
             try:
-                conn.send_command_timing("terminal length 0", strip_prompt=False, strip_command=False, read_timeout=10)
+                # Wait for the device prompt, not a fixed quiet interval on every read.
+                conn.send_command("terminal length 0", strip_prompt=False, strip_command=False, read_timeout=3)
             except Exception:
-                pass
+                try:
+                    conn.send_command_timing("terminal length 0", strip_prompt=False, strip_command=False, read_timeout=10)
+                except Exception:
+                    pass
         try:
             output = conn.send_command(command, strip_prompt=False, strip_command=False, read_timeout=30)
         except Exception:
