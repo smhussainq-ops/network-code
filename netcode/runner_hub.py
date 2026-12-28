@@ -680,6 +680,24 @@ def submit_job_result(
         # so a mismatch means corruption/bug — leave the job claimable for a retry
         # rather than bricking it.
         return {"ok": False, "message": "Result signature verification failed; result rejected."}
+    payload = job.payload or {}
+    if (job.action == "lab_rollback" and result.get("status") == "pass"
+            and ("review_digest" in payload or "recovery" in payload)):
+        # A valid signer is not proof that this receipt belongs to this rollback.
+        evidence = result.get("evidence")
+        target = payload.get("device") or {}
+        if (not isinstance(evidence, dict) or result.get("action") != "rollback"
+                or not target.get("id") or result.get("device_id") != target["id"]
+                or evidence.get("review_job_id") != job.id
+                or not payload.get("review_digest") or evidence.get("review_digest") != payload["review_digest"]
+                or not payload.get("dry_run_job_id") or evidence.get("dry_run_job_id") != payload["dry_run_job_id"]):
+            return {"ok": False, "message": "Rollback result does not match the reviewed job."}
+        if "recovery" in payload or payload.get("action") == "recover_failed_apply":
+            decision = payload.get("recovery")
+            if (not isinstance(decision, dict) or not decision.get("apply_job_id")
+                    or evidence.get("recovery_for") != decision["apply_job_id"]
+                    or evidence.get("exact_restoration") is not True):
+                return {"ok": False, "message": "Recovery lacks exact restoration proof for this application."}
     if not store.begin_job_completion(job.id, runner.id, lease_token):
         return {"ok": False, "message": "Result rejected because another request already owns job completion."}
 
@@ -687,7 +705,6 @@ def submit_job_result(
     if job.change_id != "__read__" and phase:
         result_status = str(result.get("status") or "").strip().lower()
         passed = result.get("ok", result_status == "pass") is True
-        payload = job.payload or {}
         device = payload.get("device") if isinstance(payload.get("device"), dict) else {}
         terminal = "reconcile_required" if result_status == "reconcile_required" else "passed" if passed else "failed"
         terminal_status = "failed" if terminal == "reconcile_required" else terminal
@@ -851,6 +868,8 @@ def submit_job_result(
     )
     model_error = ""
     if transition_action == "rollback" and passed:
+        # Hub annotations belong to the change, never to the signed job receipt.
+        change_result = dict(result)
         try:
             model_rollbacks = rollback_change_candidates(
                 NetworkModelRepository(store),
@@ -860,32 +879,30 @@ def submit_job_result(
                 actor=f"local-connector:{runner.id}",
                 git_root=store.paths.git_workspace,
             )
-            result = dict(result)
-            result["network_model_rollback"] = {
+            change_result["network_model_rollback"] = {
                 "ok": True,
                 "revisions": [item["revision"]["revision_id"] for item in model_rollbacks],
             }
-            store.update_change(change.id, status, result, workflow_state=workflow.state)
+            store.update_change(change.id, status, change_result, workflow_state=workflow.state)
             store.record_workflow_event(
                 change.id,
                 "network_model_rollback",
                 workflow.state,
                 workflow.state,
                 "Verified device rollback restored the linked Network Model parent.",
-                result["network_model_rollback"],
+                change_result["network_model_rollback"],
             )
         except (KeyError, NetworkModelError, ValueError) as exc:
             model_error = str(exc)
-            result = dict(result)
-            result["network_model_rollback"] = {"ok": False, "error": model_error}
-            store.update_change(change.id, "blocked", result, workflow_state=workflow.state)
+            change_result["network_model_rollback"] = {"ok": False, "error": model_error}
+            store.update_change(change.id, "blocked", change_result, workflow_state=workflow.state)
             store.record_workflow_event(
                 change.id,
                 "network_model_rollback",
                 workflow.state,
                 workflow.state,
                 "Device rollback passed, but the Network Model checkpoint failed.",
-                result["network_model_rollback"],
+                change_result["network_model_rollback"],
             )
     final_job = store.update_job(job.id, status, str(result.get("message", "")), result)
     store.record_job_signature(job.id, signature)

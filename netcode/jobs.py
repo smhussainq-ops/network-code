@@ -8,17 +8,24 @@ and then QUEUED for an on-prem runner instead of executed locally.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import os
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
+
+import yaml
 
 from netcode.inventory import Inventory
 from netcode.adapters.registry import AdapterRegistry
 from netcode.firewall_managers import ManagerJobRequest, WRITE_ACTIONS
 from netcode.entitlements import require_production_writes
-from netcode.lab import run_arista_end_to_end, run_lab_action
-from netcode.models import load_intent
-from netcode.network_model import NetworkModelError
+from netcode.lab import _validated_custom_config_state, _validated_ntp_state, run_arista_end_to_end, run_lab_action
+from netcode.intent_utils import rollback_config, verification_hint
+from netcode.models import load_intent, load_intent_data
+from netcode.network_model import NetworkModelError, revision_content_sha256
 from netcode.network_model_lifecycle import (
     assert_change_model_rollback_is_current,
     rollback_change_candidates,
@@ -26,7 +33,7 @@ from netcode.network_model_lifecycle import (
 from netcode.network_model_store import NetworkModelRepository
 from netcode.paths import WorkspacePaths
 from netcode.rendering import render_intent
-from netcode.store import DEFAULT_ORG_ID, PlatformStore, record_to_dict
+from netcode.store import ChangeRecord, DEFAULT_ORG_ID, JobRecord, PlatformStore, record_to_dict
 from netcode.ui_config import configured_inventory_path, configured_policy_path
 from netcode.workflow import require_action_allowed, state_after_lab_action
 from netcode.yamlio import read_yaml
@@ -66,10 +73,147 @@ def runner_pool() -> str:
     return os.environ.get("NETCODE_RUNNER_POOL", "store-lab").strip() or "store-lab"
 
 
+def _digest(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                     allow_nan=False).encode()).hexdigest()
+
+
+def proposal_revision(evidence: dict, verification: list[str]) -> dict:
+    """Keep review dependencies even after a dry-run replaces the change result."""
+    plan = evidence["plan"]
+    return {
+        "intent": _digest(evidence["pipeline"]["intent"]),
+        "commands": _digest(plan["commands"]),
+        "rollback": _digest(plan["rollback"]),
+        "verification": verification,
+        "model": evidence["network_model"],
+        "recommendation": _digest(evidence.get("recommendation_evidence")),
+    }
+
+
 class JobRunner:
     def __init__(self, paths: WorkspacePaths, store: PlatformStore | None = None):
         self.paths = paths
         self.store = store or PlatformStore(paths)
+
+    def review(self, change: ChangeRecord, *, dispatch=None, verify=False, recovery=None) -> tuple[str, JobRecord, dict]:
+        """Read the current reviewed bytes, never infer authority from a status label."""
+        from netcode.runner_hub import sign_result
+
+        proposal = self.store.rez_proposal(change.id)
+        revision = ((proposal.evidence or {}).get("review_revision") if proposal else None)
+        if not revision or not change.last_job_id or execution_mode() != "runner":
+            raise ValueError("A bound runner dry run is required for this Rez draft.")
+        job = self.store.get_job(change.last_job_id)
+        applied = None
+        if recovery is not None and (verify or not dispatch or dispatch[0]["action"] != "rollback"
+                                     or change.workflow_state != "failed" or recovery["apply_job_id"] != job.id):
+            raise ValueError("Recovery must reference the latest failed application.")
+        if verify or (dispatch and dispatch[0]["action"] == "rollback"):
+            result = job.result or {}
+            receipt = result.get("evidence")
+            if (job.action != "lab_apply" or job.change_id != change.id or job.org_id != change.org_id
+                    or not (job.payload or {}).get("dry_run_job_id") or not job.claimed_by
+                    or not isinstance(receipt, dict) or receipt.get("review_job_id") != job.id
+                    or receipt.get("review_digest") != job.payload.get("review_digest")
+                    or receipt.get("dry_run_job_id") != job.payload["dry_run_job_id"]
+                    or (job.status, result.get("status")) != (
+                        ("failed", "fail") if recovery is not None else ("completed", "pass"))
+                    or result.get("action") != "apply" or result.get("device_id") != change.device_id
+                    or not job.signature or not hmac.compare_digest(job.signature, sign_result(
+                        self.store.runner_hmac_secret(job.claimed_by), result))):
+                raise ValueError("Missing signed apply for this change.")
+            applied = job
+            job = self.store.get_job(job.payload["dry_run_job_id"])
+        result = job.result or {}
+        if (job.change_id != change.id or job.org_id != change.org_id or job.status != "completed"
+                or job.action != "lab_dry-run" or not job.claimed_by or not job.signature
+                or not isinstance(result.get("evidence"), dict) or result["evidence"].get("review_job_id") != job.id
+                or result.get("status") != "pass" or result.get("action") != "dry-run"
+                or result.get("device_id") != change.device_id
+                or not hmac.compare_digest(sign_result(self.store.runner_hmac_secret(job.claimed_by), result),
+                                           job.signature)):
+            raise ValueError("The current signed dry-run proof is missing or invalid.")
+        payload, pool, runner = dispatch or self._runner_job_spec(
+            Path(change.intent_path), "dry-run", change.device_id, change.id, change.org_id)
+        original = job.payload or {}
+        expected = {**original, "action": payload["action"]}
+        before = (result.get("evidence") or {}).get("rollback_state")
+        if (original.get("action") != "dry-run" or original.get("change_id") != change.id
+                or not original.get("review_plan")):
+            raise ValueError("Wrong operation in dry-run evidence.")
+        if payload["action"] == "apply" and before is not None:
+            expected["approved_pre_change_state"] = before
+        if payload["action"] == "rollback" and "rollback_state" in payload:
+            expected["rollback_state"] = before
+        if (payload != expected or pool != job.pool or runner != job.target_runner_id
+                or (runner and runner != job.claimed_by) or payload["device"]["id"] != change.device_id):
+            raise ValueError("The target or plan differs from the last dry run.")
+        intent = yaml.safe_load(payload["intent_yaml"])
+        typed = load_intent_data(intent)
+        device = SimpleNamespace(**payload["device"])
+        if typed.change_type == "custom_config":
+            _validated_custom_config_state(device, before)
+        elif typed.change_type == "ntp_standardize":
+            _validated_ntp_state(device, typed, before)
+        rollback = rollback_config(typed)
+        if (_digest(intent) != revision["intent"] or _digest(payload["rendered_config"]) != revision["commands"]
+                or _digest(rollback) != revision["rollback"] or not rollback.strip()
+                or typed.targets.device_ids != [change.device_id]):
+            raise ValueError("The executable plan differs from the validated proposal.")
+        model = revision["model"]
+        repository = NetworkModelRepository(self.store)
+        linked = repository.revisions_for_link(change.org_id, link_type="change", external_id=change.id)
+        expected_links = [model["candidate_revision_id"]] if model["candidate_revision_id"] else []
+        if [item["revision_id"] for item in linked] != expected_links:
+            raise ValueError("The linked network design differs from the reviewed plan.")
+        model_digest = None
+        if model["environment_id"]:
+            active = repository.active_revision(change.org_id, model["environment_id"]) or {}
+            allowed = {model["parent_revision_id"]}
+            if applied and expected_links:
+                allowed.add(model["candidate_revision_id"])
+            if active.get("revision_id") not in allowed:
+                raise ValueError("Network design changed after the proposal.")
+            if expected_links:
+                candidate = repository.get_revision(change.org_id, model["environment_id"],
+                                                    model["candidate_revision_id"])
+                # The approval itself is recorded later; it is not part of the candidate diff.
+                model_digest = revision_content_sha256({**candidate, "approval": None})
+        digest = _digest({
+            "organization": change.org_id, "change": change.id, "device": change.device_id,
+            "design": model_digest,
+            "proposal": proposal.id, "revision": revision, "dry_run": job.id, "proof": result,
+            "operation": original, "pool": pool, "runner": job.claimed_by,
+            "verification": verification_hint(typed),
+        })
+        if applied or change.workflow_state == "approved":
+            receipt = self.store.review_receipt(change.id)
+            if receipt.get("review_digest") != digest or receipt.get("dry_run_job_id") != job.id:
+                raise ValueError("Approval is missing or no longer matches the plan.")
+        if applied and (applied.payload.get("review_digest") != digest or applied.claimed_by != job.claimed_by
+                        or applied.payload.get("intent_yaml") != original["intent_yaml"]
+                        or applied.payload.get("device") != original["device"]):
+            raise ValueError("Apply receipt does not match the reviewed plan.")
+        if recovery is not None:
+            from netcode.lab import normalize_platform
+
+            if (typed.change_type != "custom_config" or normalize_platform(device.platform) != "arista_eos"
+                    or not recovery.get("approved_by") or recovery.get("review_digest") != digest
+                    or not before or applied.target_runner_id != job.claimed_by
+                    or applied.payload != {**original, "action": "apply", "approved_pre_change_state": before,
+                                           "review_digest": digest, "dry_run_job_id": job.id}):
+                raise ValueError("No recovery proof for this reviewed application.")
+            evidence = applied.result["evidence"]
+            check = evidence.get("verification")
+            if (evidence.get("commit_accepted") is not True or evidence.get("write_started") is not True
+                    or evidence.get("rollback_state") != before or not isinstance(check, dict)
+                    or check.get("found") is not False or check.get("expected_found") is not True
+                    or not check.get("needle") or check.get("command") != "show running-config"):
+                raise ValueError("Recovery needs a proven commit followed by a failed presence check.")
+        return digest, job, {"commands": payload["rendered_config"], "rollback": rollback,
+                             "verification": revision["verification"],
+                             **({"failed_apply": applied} if recovery is not None else {})}
 
     def run_full_arista(
         self,
@@ -118,6 +262,7 @@ class JobRunner:
         change_id: str | None = None,
         *,
         org_id: str = DEFAULT_ORG_ID,
+        recovery: dict | None = None,
     ) -> dict[str, object]:
         change = (
             self.store.get_change(change_id)
@@ -126,10 +271,16 @@ class JobRunner:
         )
         if change.org_id != org_id:
             raise ValueError("Change does not belong to the requesting organization")
+        governed = change.source == "rez_rca" or self.store.rez_proposal(change.id) is not None
+        if governed and (str(intent_path) != change.intent_path or device_id != change.device_id):
+            raise ValueError("Use the exact draft and device from the reviewed change.")
         if action in {"apply", "rollback"}:
             require_production_writes(org_id=change.org_id)
+        failed_rollback = governed and action == "rollback" and change.workflow_state == "failed"
+        if failed_rollback != (recovery is not None):
+            raise ValueError("Recovery requires explicit approval for the failed application only.")
         intrinsic_gate = intrinsic_approval_required(intent_path)
-        needs_approval = approval_required() or intrinsic_gate
+        needs_approval = approval_required() or intrinsic_gate or governed
         if action == "apply" and needs_approval and change.workflow_state != "approved":
             message = "Approval gate: the licensed human-approval policy must be satisfied before apply."
             self.store.record_workflow_event(change.id, "apply", change.workflow_state, change.workflow_state,
@@ -142,7 +293,8 @@ class JobRunner:
                            "workflow_state": change.workflow_state, "approval_required": True},
             }
         try:
-            require_action_allowed(change.workflow_state, action)
+            if not failed_rollback:
+                require_action_allowed(change.workflow_state, action)
             if action == "rollback":
                 assert_change_model_rollback_is_current(
                     NetworkModelRepository(self.store),
@@ -167,6 +319,8 @@ class JobRunner:
                 "result": blocked,
             }
 
+        if governed and action in {"apply", "rollback"} and execution_mode() != "runner":
+            raise ValueError("Rez device changes require reviewed runner evidence.")
         if execution_mode() == "runner":
             payload, pool, target_runner_id = self._runner_job_spec(
                 intent_path,
@@ -175,6 +329,19 @@ class JobRunner:
                 change.id,
                 change.org_id,
             )
+            reviewed = None
+            recovery_proof = None
+            if governed and action in {"apply", "rollback"}:
+                digest, proof, bound = self.review(change, dispatch=(payload, pool, target_runner_id), recovery=recovery)
+                reviewed = (change, proof, digest)
+                target_runner_id = proof.claimed_by
+                payload.update(review_digest=digest, dry_run_job_id=proof.id)
+                if failed_rollback:
+                    failed = bound["failed_apply"]
+                    recovery_proof = (failed, recovery)
+                    # Older connectors must refuse this command, not treat it as ordinary rollback.
+                    payload.update(action="recover_failed_apply", recovery=recovery,
+                                   rollback_state=proof.result["evidence"]["rollback_state"])
             job = self.store.queue_job(
                 change.id,
                 f"lab_{action}",
@@ -182,6 +349,8 @@ class JobRunner:
                 payload,
                 target_runner_id=target_runner_id,
                 retry_terminal=action in {"dry-run", "verify"},
+                reviewed=reviewed,
+                **({"recovery_proof": recovery_proof} if failed_rollback else {}),
             )
             self.store.record_execution_event(
                 event_id=str(uuid.uuid4()),
@@ -201,7 +370,8 @@ class JobRunner:
                 change.workflow_state,
                 change.workflow_state,
                 f"Queued lab {action} for runner pool '{pool}'.",
-                {"job_id": job.id, "queued": True, "pool": pool},
+                {"job_id": job.id, "queued": True, "pool": pool,
+                 **({"recovery": recovery} if failed_rollback else {})},
             )
             return {
                 "ok": True,
@@ -457,7 +627,15 @@ class JobRunner:
         public catalog are routed back to that exact runner, rather than merely
         to any connector that happens to share its pool.
         """
-        intent = load_intent(intent_path)
+        # Render the same snapshot that will be queued, even if the file changes mid-read.
+        intent_yaml = intent_path.read_text(encoding="utf-8")
+        try:
+            data = yaml.safe_load(intent_yaml)
+        except yaml.YAMLError as exc:
+            raise ValueError("Invalid intent document.") from exc
+        if not isinstance(data, dict):
+            raise ValueError("Intent must be a mapping.")
+        intent = load_intent_data(data)
         inventory = Inventory(configured_inventory_path(self.paths))
         requested_id = str(device_id or "").strip()
         if not requested_id and intent.targets.device_ids:
@@ -517,11 +695,17 @@ class JobRunner:
             "action": action,
             "change_id": change_id,
             "device": public_device,
-            "intent_yaml": intent_path.read_text(encoding="utf-8"),
+            "intent_yaml": intent_yaml,
             "rendered_config": render.config,
             "policy_yaml": policy_path.read_text(encoding="utf-8") if policy_path.exists() else "",
             **operation_context,
         }
+        # Included in the dry-run payload, its approval digest and the immutable dispatch.
+        if (data.get("metadata") or {}).get("source") == "rez_rca":
+            payload["review_plan"] = {
+                "rollback": rollback_config(intent),
+                "verification": verification_hint(intent),
+            }
         return payload, pool, target_runner_id
 
     def _runner_payload(self, intent_path: Path, action: str, device_id: str | None, change_id: str) -> dict[str, object]:

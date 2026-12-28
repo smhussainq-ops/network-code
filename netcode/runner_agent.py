@@ -1113,6 +1113,118 @@ def _runner_workspace_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def _matches_review(job: dict[str, Any], intent: Any, device: Any, render: Any) -> bool:
+    """Check the local interpretation of the queue snapshot. The hub owns approval."""
+    from netcode.intent_utils import verification_hint
+    from netcode.lab import rollback_config
+    from netcode.store import job_idempotency_key
+
+    payload = job["payload"]
+    action = "rollback" if "recovery" in payload else payload["action"]
+    target = {"id": device.id, "host": device.host, "platform": device.platform, "port": device.port}
+    if (action not in {"dry-run", "apply", "rollback"} or job.get("action") != f"lab_{action}"
+            or not job.get("id") or not job.get("org_id") or not job.get("change_id")
+            or job["change_id"] != payload.get("change_id") or payload.get("device") != target
+            or job.get("device_id") != device.id.lower() or intent.targets.device_ids != [device.id]
+            or intent.targets.device_group or not render.config.strip()
+            or render.config != payload.get("rendered_config")):
+        return False
+    rollback = rollback_config(intent)
+    if not rollback.strip() or payload.get("review_plan") != {
+        "rollback": rollback, "verification": verification_hint(intent),
+    }:
+        return False
+    # This is a consistency check, not a signature or permission to write. Only
+    # dry-run may carry the store's retry suffix; write operations are single-use.
+    expected = job_idempotency_key(org_id=job["org_id"], change_id=job["change_id"],
+                                   action=job["action"], device_id=job["device_id"], payload=payload)
+    operation = str(job.get("idempotency_key") or "")
+    if action == "dry-run":
+        return (not payload.get("review_digest") and not payload.get("dry_run_job_id")
+                and bool(job.get("claimed_by")) and job.get("target_runner_id") in (None, job["claimed_by"])
+                and bool(re.fullmatch(re.escape(expected) + r"(?::retry:[0-9]+)?", operation)))
+    # Safety: a SHA-256 review digest is 64 lowercase hex characters.
+    return (operation == expected and bool(job.get("claimed_by"))
+            and job["claimed_by"] == job.get("target_runner_id")
+            and bool(payload.get("dry_run_job_id")) and payload["dry_run_job_id"] != job["id"]
+            and bool(re.fullmatch(r"[0-9a-f]{64}", str(payload.get("review_digest") or ""))))
+
+
+def _recover_reviewed_apply(job, device, intent, render, progress):
+    """Recover only an unambiguous additive EOS change, never retry an uncertain write."""
+    from netcode.lab import (AristaEOSLabAdapter, _custom_config_state_matches, _normalized_running_config,
+                             _validated_custom_config_state, normalize_platform, rollback_config)
+    from netcode.operation_ledger import RunnerOperationLedger
+    from netcode.store import job_idempotency_key
+
+    payload = job["payload"]
+    decision = payload["recovery"]
+    evidence = {"write_started": False, "exact_restoration": False}
+
+    def refuse():
+        return {"status": "fail", "message": "Recovery evidence or exact configuration did not match.",
+                "evidence": evidence}
+
+    if (payload["action"] != "recover_failed_apply" or not isinstance(decision, dict) or not decision.get("approved_by")
+            or not decision.get("apply_job_id") or decision.get("review_digest") != payload["review_digest"]
+            or normalize_platform(device.platform) != "arista_eos" or intent.change_type != "custom_config"):
+        return refuse()
+    before = _validated_custom_config_state(device, payload.get("rollback_state"))
+    applied = {k: v for k, v in payload.items() if k not in {"recovery", "rollback_state"}}
+    applied.update(action="apply", approved_pre_change_state=before)
+    key = job_idempotency_key(org_id=job["org_id"], change_id=job["change_id"], action="lab_apply",
+                              device_id=job["device_id"], payload=applied)
+    local = RunnerOperationLedger(OPERATION_LEDGER_FILE).get(key) or {}
+    result = local.get("result") or {}
+    receipt = result.get("evidence") or {}
+    if (local.get("status") != "completed" or result.get("status") != "fail"
+            or receipt.get("commit_accepted") is not True or receipt.get("rollback_state") != before
+            or receipt.get("review_job_id") != decision["apply_job_id"]
+            or receipt.get("review_digest") != payload["review_digest"]
+            or receipt.get("dry_run_job_id") != payload["dry_run_job_id"]):
+        return refuse()
+
+    # Exact inverse of a single new top-level stanza only. Do not infer a
+    # deletion from a verification substring, replacement or unrelated drift.
+    lines = _normalized_running_config(render.config).splitlines()
+    inverse = rollback_config(intent)
+    if (not lines or inverse.strip() != "no " + lines[0] or lines[0].startswith("no ")
+            or any(not line.startswith(" ") for line in lines[1:])):
+        return refuse()
+    adapter = AristaEOSLabAdapter(device, progress=progress, operation="rollback", operation_id=job["idempotency_key"])
+    adapter.connect()
+    try:
+        current = _normalized_running_config(adapter.show("show running-config")).splitlines()
+        indexes = [i for i, line in enumerate(current) if line == lines[0]]
+        if len(indexes) != 1:  # Safety: ambiguous stanza ownership cannot authorize deletion.
+            return refuse()
+        start, = indexes
+        end = start + len(lines)
+        prior = "\n".join(current[:start] + current[end:])
+        if (current[start:end] != lines or not prior.strip() or not _custom_config_state_matches(prior, before)
+                or (end < len(current) and current[end][:1].isspace())):
+            return refuse()
+        evidence.update(write_started=True, recovery_for=decision["apply_job_id"])
+        session = adapter.config_session(inverse, "rollback")
+        if session.status != "pass":
+            return refuse()
+    finally:
+        adapter.disconnect()
+
+    # Re-open read-only. An accepted commit or a missing fragment is not restoration.
+    reader = AristaEOSLabAdapter(device, operation="verify")
+    reader.connect()
+    try:
+        restored = reader.show("show running-config")
+        if not _custom_config_state_matches(restored, before):
+            return refuse()
+    finally:
+        reader.disconnect()
+    evidence["exact_restoration"] = True
+    return {"status": "pass", "message": "Independent read matched the reviewed starting configuration.",
+            "evidence": evidence}
+
+
 def _execute_job_inner(
     job: dict[str, Any],
     progress: Callable[[dict[str, Any]], None] | None = None,
@@ -1121,13 +1233,29 @@ def _execute_job_inner(
     # Imports are local so `enroll` works even without the full netcode package installed.
     import tempfile
     from netcode.inventory import Inventory
-    from netcode.lab import AristaEOSLabAdapter, run_lab_action_for_device
-    from netcode.models import load_intent
+    from netcode.lab import run_lab_action_for_device
+    from netcode.models import load_intent_data
     from netcode.rendering import render_intent
     from netcode.runner_checks import local_policy_gate
+    from netcode.yamlio import read_yaml
 
     payload = job.get("payload") or {}
     job_action = str(job.get("action") or "")
+    reviewed = any(field in payload for field in ("review_plan", "review_digest", "dry_run_job_id", "recovery"))
+    action = payload.get("action")
+
+    def mismatch() -> dict[str, Any]:
+        return {"status": "fail", "action": job_action.removeprefix("lab_"),
+                "device_id": job.get("device_id"), "error": "review_mismatch",
+                "message": "Local execution differs from the reviewed plan. No commands sent.",
+                "evidence": {"write_started": False, "review_job_id": job.get("id")}}
+
+    if "recovery" in payload:
+        if action != "recover_failed_apply":
+            return mismatch()
+        action = "rollback"
+    if reviewed and (job_action != f"lab_{action}" or action not in ("dry-run", "apply", "rollback")):
+        return mismatch()
     if job_action.startswith("read_"):
         return _execute_read(job_action[len("read_"):], payload, progress=progress)
     if job_action.startswith("manager_"):
@@ -1140,7 +1268,6 @@ def _execute_job_inner(
             inventory_path=INVENTORY_FILE,
             ledger_path=MANAGER_LEDGER_FILE,
         )
-    action = payload.get("action")
     if action == "ansible_pack":
         return _execute_ansible_pack(payload)
     device_spec = payload.get("device") or {}
@@ -1153,7 +1280,11 @@ def _execute_job_inner(
     workdir = Path(tempfile.mkdtemp(prefix="netcode-runner-"))
     intent_path = workdir / "intent.yaml"
     intent_path.write_text(payload.get("intent_yaml", ""), encoding="utf-8")
-    intent = load_intent(intent_path)
+    # The typed model omits the proposal source. Inspect it before conversion
+    # so stripping the receipt cannot downgrade a Rez change to an ordinary job.
+    document = read_yaml(intent_path)
+    reviewed = reviewed or (document.get("metadata") or {}).get("source") == "rez_rca"
+    intent = load_intent_data(document)
 
     # Credentials and the authoritative platform come only from the connector's
     # inventory. Resolve them before rendering so a cloud payload cannot select
@@ -1164,9 +1295,18 @@ def _execute_job_inner(
     inventory = Inventory(INVENTORY_FILE)
     device = inventory.find_device(device_id)
     if device is None:
+        if reviewed:
+            return mismatch()
         return {"status": "fail", "action": action, "device_id": device_id,
                 "message": f"Device {device_id} not in local runner inventory."}
-    render = render_intent(intent, _RunnerPaths(ws_root), platform=device.platform)
+    try:
+        render = render_intent(intent, _RunnerPaths(ws_root), platform=device.platform)
+        if reviewed and not _matches_review(job, intent, device, render):
+            return mismatch()
+    except (ValueError, KeyError, TypeError, OSError):
+        if reviewed:
+            return mismatch()
+        raise
 
     # Second safety gate: local fail-closed policy re-check. A compromised control
     # plane cannot make the runner push forbidden config — the runner's OWN
@@ -1191,22 +1331,36 @@ def _execute_job_inner(
 
     if action not in {"dry-run", "apply", "rollback"}:
         return {"status": "fail", "action": action, "device_id": device_id, "message": f"Unknown action {action}."}
-    lab = run_lab_action_for_device(
-        device,
-        intent,
-        render,
-        action,
-        progress=progress,
-        operation_id=str(job.get("idempotency_key") or ""),
-        operation_context={
-            "approved_pre_change_state": payload.get("approved_pre_change_state"),
-            "rollback_state": payload.get("rollback_state"),
-        },
-    )
-    result = lab.__dict__ if hasattr(lab, "__dict__") else dict(lab)
+    if "recovery" in payload:
+        result = _recover_reviewed_apply(job, device, intent, render, progress)
+    else:
+        lab = run_lab_action_for_device(
+            device, intent, render, action, progress=progress,
+            operation_id=str(job.get("idempotency_key") or ""),
+            operation_context={
+                "approved_pre_change_state": payload.get("approved_pre_change_state"),
+                "rollback_state": payload.get("rollback_state"),
+            },
+        )
+        result = lab.__dict__ if hasattr(lab, "__dict__") else dict(lab)
     result.setdefault("action", action)
     result.setdefault("device_id", device_id)
     result["runner_version"] = VERSION
+    if reviewed:
+        evidence = result.setdefault("evidence", {})
+        # EOS returns both the session and immediate verification only after
+        # config_session passed. A failed session or exception proves no commit.
+        from netcode.lab import normalize_platform
+        if (action == "apply" and result.get("status") == "fail"
+                and intent.change_type == "custom_config" and normalize_platform(device.platform) == "arista_eos"
+                and isinstance(evidence.get("session"), dict) and isinstance(evidence.get("verification"), dict)
+                and evidence.get("rollback_state") and evidence["rollback_state"] == payload.get("approved_pre_change_state")
+                and "write_started" not in evidence):
+            evidence.update(write_started=True, commit_accepted=True)
+        evidence["review_job_id"] = job["id"]
+        if action != "dry-run":
+            evidence["review_digest"] = payload["review_digest"]
+            evidence["dry_run_job_id"] = payload["dry_run_job_id"]
     return result
 
 

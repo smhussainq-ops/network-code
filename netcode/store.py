@@ -466,6 +466,8 @@ class PlatformStore:
                 )
                 """
             )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_workflow_change_time "
+                         "ON workflow_events(change_id, created_at)")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS execution_events (
@@ -1032,6 +1034,197 @@ class PlatformStore:
                 raise ValueError("review draft is no longer awaiting input")
         return self.get_change(change_id)
 
+    def rez_proposal(self, change_id: str) -> WorkflowEventRecord | None:
+        # The result column is replaced by dry-run output. Keep the original contract authoritative.
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM workflow_events WHERE change_id = ? "
+                "AND action IN ('rca_proposal', 'complete_rca_draft') "
+                "ORDER BY created_at DESC, id DESC LIMIT 1",
+                (change_id,),
+            ).fetchone()
+        return self._workflow_event(row) if row else None
+
+    @staticmethod
+    def _review_receipt(conn: _EngineConn, change_id: str) -> dict:
+        row = conn.execute(
+            "SELECT evidence_json FROM workflow_events WHERE change_id = ? AND action = 'approve' "
+            "ORDER BY created_at DESC, id DESC LIMIT 1", (change_id,),
+        ).fetchone()
+        return json.loads(row["evidence_json"] or "{}") if row else {}
+
+    def review_receipt(self, change_id: str) -> dict:
+        with self._connect() as conn:
+            return self._review_receipt(conn, change_id)
+
+    def rez_outcomes(self, org: str, user: str, environment: str, runner: str, devices: list[str]) -> list[dict]:
+        """Project reviewed events, never the mutable change summary or a runner-supplied history."""
+        if not all((org, user, environment, runner, devices)):
+            return []
+        results = []
+        with self._connect() as conn:
+            signer = conn.execute("SELECT hmac_secret FROM runners WHERE id=? AND org_id=? AND revoked_at IS NULL",
+                                  (runner, org)).fetchone()
+            if not signer:
+                return []
+            for device in sorted(set(devices)):
+                changes = conn.execute("""SELECT id,site,workflow_state,status,last_job_id,updated_at
+                    FROM changes WHERE org_id=? AND device_id=? AND created_by_user_id=? AND source='rez_rca'
+                    AND workflow_state IN ('verified','rollback_available','rolled_back') AND status!='blocked'
+                    ORDER BY created_at DESC,id""", (org, device, user)).fetchall()
+                for change in changes:
+                    try:
+                        item = self._rez_outcome(conn, change, org, environment, device, runner, signer["hmac_secret"])
+                    except (KeyError, TypeError, ValueError, AttributeError):
+                        # A malformed or ambiguous proof cannot displace another device's history.
+                        continue
+                    if item:
+                        results.append(item)
+                        break  # One latest attributable change per refreshed device, not a timeline export.
+        return results
+
+    def _rez_outcome(self, conn, change, org, environment, device, runner, secret):
+        from netcode.runner_hub import sign_result
+
+        key = change["id"]
+        events = [self._workflow_event(r) for r in conn.execute(
+            "SELECT * FROM workflow_events WHERE change_id=? ORDER BY created_at,id", (key,))]
+        proposal, = [e for e in events if e.action in {"rca_proposal", "complete_rca_draft"}]
+        approval, = [e for e in events if e.action == "approve" and e.to_state == "approved"]
+        verify, = [e for e in events if e.action == "verify"]
+        origin, approved, proof = proposal.evidence, approval.evidence, verify.evidence
+        model = origin["network_model"]
+        digest = approved["review_digest"]
+        if (not change["site"] or model["environment_id"] != environment or not model["parent_revision_id"]
+                or origin["target_device"] != device or not origin["incident_id"] or not approved["approved_by"]
+                or not digest or proof["review_digest"] != digest or type(proof["ok"]) is not bool):
+            return
+
+        def signed(job_id, action, status="completed"):
+            row = conn.execute("SELECT * FROM jobs WHERE id=? AND org_id=? AND change_id=? AND device_id=? "
+                               "AND action=? AND status=? AND claimed_by=?",
+                               (job_id, org, key, device, action, status, runner)).fetchone()
+            if not row:
+                raise ValueError("Missing job")
+            job = self._job(row)
+            if (not hmac.compare_digest(sign_result(secret, job.result), job.signature or "")
+                    or job.result["device_id"] != device or job.target_runner_id not in (None, runner)):
+                raise ValueError("Unbound receipt")
+            return job
+
+        dry = signed(approved["dry_run_job_id"], "lab_dry-run")
+        if (dry.result["evidence"]["review_job_id"] != dry.id or dry.result["status"] != "pass"
+                or dry.result["action"] != "dry-run"):
+            return
+
+        def reviewed(job_id, action):
+            job = signed(job_id, "lab_" + action)
+            receipt = job.result["evidence"]
+            if (receipt["review_job_id"] != job.id or job.result["action"] != action
+                    or job.result["status"] != "pass" or job.payload["device"] != dry.payload["device"]
+                    or job.payload["intent_yaml"] != dry.payload["intent_yaml"]
+                    or any(r["review_digest"] != digest or r["dry_run_job_id"] != dry.id
+                           for r in (receipt, job.payload))):
+                raise ValueError("Unreviewed receipt")
+            return job
+
+        applied = reviewed(proof["apply_job_id"], "apply")
+        passed = proof["ok"]
+        read = signed(proof["read_job_id"], "read_verify", "completed" if passed else "failed")
+        measured = read.result["verification"]
+        if (read.result["ok"] is not passed or read.payload["present"] is not True
+                or read.payload["intent_yaml"] != applied.payload["intent_yaml"]
+                or read.payload["device_id"] != device or measured["device_id"] != device
+                or measured["action"] != "verify" or measured["status"] != ("pass" if passed else "fail")
+                or proof != dict(measured, review_digest=digest, apply_job_id=applied.id,
+                                 read_job_id=read.id, ok=passed)
+                or (verify.to_state == "verified") != passed
+                or not (proposal.created_at <= dry.created_at <= dry.updated_at <= approval.created_at
+                        <= applied.created_at <= applied.updated_at <= read.created_at
+                        <= read.updated_at <= verify.created_at)):
+            return
+        rollback = None
+        if change["workflow_state"] == "rolled_back":
+            event, = [e for e in events if e.action == "rollback" and e.to_state == "rolled_back"]
+            rollback = reviewed(event.evidence["job_id"], "rollback")
+            if (rollback.id != change["last_job_id"] or event.evidence["runner_id"] != runner
+                    or not verify.created_at <= rollback.created_at <= event.created_at <= rollback.updated_at):
+                return
+        elif change["last_job_id"] != applied.id or change["workflow_state"] != verify.to_state:
+            return
+        return dict(change_id=key, incident_id=origin["incident_id"], site=change["site"], device=device,
+                    revision=model["parent_revision_id"], review_digest=digest, apply_job_id=applied.id,
+                    applied_at=applied.updated_at, read_job_id=read.id, verified_at=verify.created_at,
+                    verification_passed=passed, rollback_job_id=rollback.id if rollback else None,
+                    rolled_back_at=rollback.updated_at if rollback else None)
+
+    def _check_revision(self, conn: _EngineConn, change_id: str, expected: ChangeRecord,
+                        dry_job: JobRecord, digest: str, action: str, recovery_proof=None) -> None:
+        """Compare and consume the reviewed state inside the approval or enqueue transaction."""
+        lock = " FOR UPDATE" if self.engine == "postgres" else ""
+        row = conn.execute("SELECT * FROM changes WHERE id = ?" + lock, (change_id,)).fetchone()
+        if not row or self._change(row) != expected:
+            raise ValueError("The reviewed change has advanced. Refresh the plan.")
+        job = conn.execute(
+            "SELECT * FROM jobs WHERE id = ? AND change_id = ? AND org_id = ?" + lock,
+            (dry_job.id, change_id, expected.org_id),
+        ).fetchone()
+        if not job or self._job(job) != dry_job:
+            raise ValueError("Dry-run proof changed. Review the plan again.")
+        if action == "approve":
+            if not digest or expected.workflow_state != "dry_run_passed" or expected.last_job_id != dry_job.id:
+                raise ValueError("Only the current dry run can be approved.")
+            return
+        approval = self._review_receipt(conn, change_id)
+        if (not digest or approval.get("review_digest") != digest
+                or approval.get("dry_run_job_id") != dry_job.id or not approval.get("approved_by")):
+            raise ValueError("This revision has no matching approval.")
+        if action == "lab_apply":
+            if expected.workflow_state != "approved" or expected.last_job_id != dry_job.id:
+                raise ValueError("Approval already used or superseded.")
+        elif action == "lab_rollback":
+            applied = conn.execute(
+                "SELECT * FROM jobs WHERE id = ? AND change_id = ? AND org_id = ? AND action = 'lab_apply'" + lock,
+                (expected.last_job_id, change_id, expected.org_id),
+            ).fetchone()
+            if recovery_proof is not None:
+                failed, decision = recovery_proof
+                if (expected.workflow_state != "failed" or not applied or self._job(applied) != failed
+                        or not self._recovery_matches(conn, failed, decision, dry_job, digest)):
+                    raise ValueError("Recovery proof is missing, expired or mismatched.")
+                return
+            if (not applied or applied["status"] != "completed"
+                    or (self._job(applied).payload or {}).get("review_digest") != digest):
+                raise ValueError("Rollback does not match a completed application of this revision.")
+        else:
+            raise ValueError("Unsupported review operation.")
+
+    @staticmethod
+    def _recovery_matches(conn, failed, decision, dry, digest):
+        from netcode.runner_hub import sign_result
+
+        result = failed.result or {}
+        evidence = result.get("evidence") or {}
+        before = ((dry.result or {}).get("evidence") or {}).get("rollback_state")
+        runner = conn.execute("SELECT hmac_secret FROM runners WHERE id = ? AND org_id = ? "
+                              "AND revoked_at IS NULL", (dry.claimed_by, dry.org_id)).fetchone()
+        return bool(
+            runner and dry.signature and dry.status == "completed" and dry.action == "lab_dry-run"
+            and hmac.compare_digest(dry.signature, sign_result(runner["hmac_secret"], dry.result))
+            and decision.get("approved_by") and decision.get("apply_job_id") == failed.id
+            and decision.get("review_digest") == digest and failed.status == "failed"
+            and failed.action == "lab_apply" and failed.change_id == dry.change_id and failed.org_id == dry.org_id
+            and failed.target_runner_id == failed.claimed_by == dry.claimed_by
+            and failed.device_id == dry.device_id and failed.pool == dry.pool
+            and failed.payload == {**dry.payload, "action": "apply", "review_digest": digest,
+                                   "dry_run_job_id": dry.id, "approved_pre_change_state": before}
+            and result.get("status") == "fail" and result.get("action") == "apply"
+            and evidence.get("review_job_id") == failed.id and evidence.get("review_digest") == digest
+            and evidence.get("dry_run_job_id") == dry.id and evidence.get("commit_accepted") is True
+            and evidence.get("write_started") is True and before and evidence.get("rollback_state") == before
+            and failed.signature and hmac.compare_digest(failed.signature, sign_result(runner["hmac_secret"], result))
+        )
+
     def record_workflow_event(
         self,
         change_id: str,
@@ -1040,11 +1233,17 @@ class PlatformStore:
         to_state: str,
         message: str,
         evidence: dict[str, Any] | None = None,
+        *,
+        reviewed: tuple[ChangeRecord, JobRecord, str] | None = None,
     ) -> WorkflowEventRecord:
         now = utc_now()
         event_id = str(uuid.uuid4())
         evidence_json = json.dumps(evidence) if evidence is not None else None
         with self._connect() as conn:
+            if reviewed is not None:
+                if self.engine == "sqlite":
+                    conn.execute("BEGIN IMMEDIATE")
+                self._check_revision(conn, change_id, *reviewed, action)
             conn.execute(
                 """
                 INSERT INTO workflow_events
@@ -1053,10 +1252,13 @@ class PlatformStore:
                 """,
                 (event_id, change_id, action, from_state, to_state, message, now, evidence_json),
             )
-            conn.execute(
-                "UPDATE changes SET workflow_state = ?, updated_at = ? WHERE id = ?",
-                (to_state, now, change_id),
-            )
+            # A delayed enqueue notification must not overwrite a faster signed completion.
+            if not (evidence and evidence.get("queued") and from_state == to_state
+                    and action in {"apply", "rollback", "dry-run"}):
+                conn.execute(
+                    "UPDATE changes SET workflow_state = ?, updated_at = ? WHERE id = ?",
+                    (to_state, now, change_id),
+                )
         return self.get_workflow_event(event_id)
 
     def get_change(self, change_id: str) -> ChangeRecord:
@@ -2862,6 +3064,8 @@ class PlatformStore:
         device_id: str | None = None,
         idempotency_key: str | None = None,
         retry_terminal: bool = False,
+        reviewed: tuple[ChangeRecord, JobRecord, str] | None = None,
+        recovery_proof: tuple[JobRecord, dict] | None = None,
     ) -> JobRecord:
         """Queue one change operation with a durable idempotency boundary.
 
@@ -2877,9 +3081,43 @@ class PlatformStore:
         with self._connect() as conn:
             if self.engine == "sqlite":
                 conn.execute("BEGIN IMMEDIATE")
-            org_row = conn.execute("SELECT org_id FROM changes WHERE id = ?", (change_id,)).fetchone()
+            lock = " FOR UPDATE" if self.engine == "postgres" else ""
+            org_row = conn.execute("SELECT org_id, source FROM changes WHERE id = ?" + lock, (change_id,)).fetchone()
             if not org_row:
                 raise ValueError(f"Unknown change {change_id}")
+            governed = bool(
+                reviewed or "review_digest" in payload or org_row["source"] == "rez_rca" or conn.execute(
+                    "SELECT id FROM workflow_events WHERE change_id = ? "
+                    "AND action IN ('rca_proposal', 'complete_rca_draft') LIMIT 1", (change_id,),
+                ).fetchone()
+            )
+            if recovery_proof is not None and (not governed or action != "lab_rollback"):
+                raise ValueError("Recovery is only valid for a reviewed rollback.")
+            if governed:
+                if action not in {"lab_dry-run", "lab_apply", "lab_rollback"} or (
+                    action == "lab_dry-run" and payload.get("action") != "dry-run"
+                ):
+                    raise ValueError("Operation is outside the reviewed Rez plan.")
+            if governed and action in {"lab_apply", "lab_rollback"}:
+                if not reviewed or idempotency_key or retry_terminal:
+                    raise ValueError("A reviewed Rez revision is required.")
+                self._check_revision(conn, change_id, *reviewed, action, recovery_proof)
+                change, dry, digest = reviewed
+                # Build the only permissible dispatch from the locked proof. Do not
+                # insert a mutable caller payload after comparing just its digest field.
+                bound = {**dry.payload, "action": action.removeprefix("lab_"),
+                         "review_digest": digest, "dry_run_job_id": dry.id}
+                state = (dry.result.get("evidence") or {}).get("rollback_state")
+                if action == "lab_apply" and state is not None:
+                    bound["approved_pre_change_state"] = state
+                if action == "lab_rollback" and "rollback_state" in payload:
+                    bound["rollback_state"] = state
+                if recovery_proof is not None:
+                    bound.update(action="recover_failed_apply", recovery=recovery_proof[1], rollback_state=state)
+                if (payload != bound or pool != dry.pool or target_runner_id != dry.claimed_by
+                        or canonical_device != change.device_id.lower()):
+                    raise ValueError("Queued operation differs from the reviewed revision.")
+                payload = bound
             org_id = str(org_row["org_id"] or DEFAULT_ORG_ID)
             caller_key = str(idempotency_key or "").strip()
             base_operation_key = caller_key or job_idempotency_key(
@@ -3449,6 +3687,56 @@ class PlatformStore:
                     )
         return recovered
 
+    def _review_still_current(self, conn: _EngineConn, job: JobRecord, runner_id: str) -> bool:
+        change = conn.execute("SELECT * FROM changes WHERE id = ? AND org_id = ?",
+                              (job.change_id, job.org_id)).fetchone()
+        payload = job.payload or {}
+        if not change:
+            return False
+        if (change["source"] != "rez_rca" and "review_digest" not in payload
+                and not conn.execute("SELECT id FROM workflow_events WHERE change_id = ? "
+                                     "AND action IN ('rca_proposal', 'complete_rca_draft') LIMIT 1",
+                                     (job.change_id,)).fetchone()):
+            return True
+        if job.action == "lab_dry-run":
+            return payload.get("action") == "dry-run"
+        if job.action not in {"lab_apply", "lab_rollback"}:
+            return False
+        approval = self._review_receipt(conn, job.change_id)
+        states = {"approved"} if job.action == "lab_apply" else {"rollback_available", "verified", "completed"}
+        if "recovery" in payload:
+            decision = payload["recovery"]
+            if (job.action != "lab_rollback" or payload.get("action") != "recover_failed_apply"
+                    or not isinstance(decision, dict)):
+                return False
+
+            def proof(key):
+                row = conn.execute("SELECT * FROM jobs WHERE id = ? AND org_id = ? AND change_id = ?",
+                                   (key, job.org_id, job.change_id)).fetchone()
+                return self._job(row) if row else None
+
+            failed = proof(decision.get("apply_job_id"))
+            dry = proof(payload.get("dry_run_job_id"))
+            if (not failed or not dry or not dry.payload or not dry.result
+                    or dry.claimed_by != runner_id or not self._recovery_matches(
+                        conn, failed, decision, dry, approval.get("review_digest"))):
+                return False
+            if payload != {**dry.payload, "action": "recover_failed_apply", "recovery": decision,
+                           "dry_run_job_id": dry.id, "review_digest": approval.get("review_digest"),
+                           "rollback_state": dry.result["evidence"]["rollback_state"]}:
+                return False
+            states = {"failed"}
+        return bool(
+            approval.get("review_digest") and approval.get("review_digest") == payload.get("review_digest")
+            and approval.get("dry_run_job_id") == payload.get("dry_run_job_id")
+            and change["last_job_id"] == job.id and change["workflow_state"] in states
+            and job.target_runner_id == runner_id
+            and job.idempotency_key == job_idempotency_key(
+                org_id=job.org_id, change_id=job.change_id, action=job.action, device_id=job.device_id,
+                payload=payload,
+            )
+        )
+
     def claim_next_job(self, org_id: str, pool: str, runner_id: str) -> JobRecord | None:
         """Atomically claim the oldest queued job for a (org, pool). Concurrent- and tenant-safe:
         a runner may only claim jobs in its OWN org, and catalog-targeted jobs may
@@ -3523,12 +3811,21 @@ class PlatformStore:
                 conn.execute("RELEASE SAVEPOINT device_claim")
             if cursor.rowcount != 1:
                 return None  # another runner won the race
+            # Return the snapshot from the claim transaction, not a later mutable re-read.
+            claimed = self._job(conn.execute("SELECT * FROM jobs WHERE id = ?", (row["id"],)).fetchone())
+            if (not claimed.action.startswith("read_")
+                    and not self._review_still_current(conn, claimed, runner_id)):
+                conn.execute(
+                    "UPDATE jobs SET status = 'blocked', message = ?, lease_token_hash = NULL, "
+                    "lease_expires_at = NULL WHERE id = ?",
+                    ("Reviewed revision changed before dispatch; no write sent.", claimed.id),
+                )
+                return None
         # Fetch the job WITH its real payload to hand back to the runner (it
         # needs any discovery credentials to reach the not-yet-trusted device),
         # then scrub the STORED copy immediately. A runner that dies mid-read
         # therefore never leaves the credential at rest in the control plane —
         # the previous scrub-on-successful-result missed exactly that case.
-        claimed = self.get_job(row["id"])
         claimed = JobRecord(**{**claimed.__dict__, "lease_token": lease_token})
         phase = execution_phase_for_job(claimed.action)
         if claimed.change_id != "__read__" and phase:

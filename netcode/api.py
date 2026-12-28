@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool
 
 from netcode.ai_assistant import assistant_response
 from netcode.ansible_backend import (
@@ -100,7 +100,7 @@ from netcode.fleet import (
 from netcode.gitops import gitops_plan
 from netcode.inventory import Inventory
 from netcode.intent_utils import lab_write_supported, plan_metadata, production_write_supported, rollback_config
-from netcode.jobs import JobRunner, execution_mode, runner_pool
+from netcode.jobs import JobRunner, execution_mode, proposal_revision, runner_pool
 from netcode.lab import AristaEOSLabAdapter, lab_status, run_arista_end_to_end, run_lab_action
 from netcode.legal import privacy_notice_url, software_agreement
 from netcode.auth import (
@@ -367,8 +367,19 @@ class FleetRetryRequest(BaseModel):
 
 
 class ApproveRequest(BaseModel):
+    expected_intent_digest: str | None = None
     approved_by: str = ""  # used when auth is off; with auth on the principal is the approver
     operator_ack: bool = False
+
+
+class FailedApplyReview(ApproveRequest):
+    apply_job_id: str
+    expected_intent_digest: str
+    operator_ack: StrictBool
+
+
+class RollbackRequest(IntentPathRequest):
+    recovery: FailedApplyReview | None = None
 
 
 class DriftWatchRequest(BaseModel):
@@ -476,6 +487,7 @@ class RunnerReadRequest(BaseModel):
     action: str
     payload: dict = {}
     timeout: float = 60.0
+    include_change_history: bool = False
 
 
 class RcaRemediationProposalRequest(BaseModel):
@@ -3005,15 +3017,34 @@ def api_lab_apply(request: IntentPathRequest, http_request: Request) -> dict[str
 
 
 @app.post("/api/lab/rollback")
-def api_lab_rollback(request: IntentPathRequest, http_request: Request) -> dict[str, object]:
-    require_production_writes(org_id=_request_principal(http_request).org_id)
+def api_lab_rollback(request: RollbackRequest, http_request: Request) -> dict[str, object]:
+    principal = _request_principal(http_request)
+    require_production_writes(org_id=principal.org_id)
+    recovery = None
+    decision = getattr(request, "recovery", None)
+    if decision is not None:
+        if not decision.operator_ack or not request.change_id:
+            raise HTTPException(status_code=409, detail="Review the failed application before requesting recovery.")
+        try:
+            change = PlatformStore(paths()).get_change(request.change_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Unknown change.") from exc
+        if change.org_id != principal.org_id:
+            raise HTTPException(status_code=404, detail="Unknown change.")
+        approver = _approver_identity(
+            principal, decision.approved_by, change.requested_by, change.created_by_user_id,
+            approval_mode=_approval_policy(principal.org_id), operator_ack=decision.operator_ack,
+        )
+        recovery = {"apply_job_id": decision.apply_job_id, "review_digest": decision.expected_intent_digest,
+                    "approved_by": approver, "approved_by_user_id": principal.user_id}
     try:
         result = JobRunner(paths()).run_lab_action(
             Path(request.intent_path),
             "rollback",
             request.device_id,
             request.change_id,
-            org_id=_request_principal(http_request).org_id,
+            org_id=principal.org_id,
+            **({"recovery": recovery} if recovery else {}),
         )
         change = result.get("change")
         if isinstance(change, dict) and change.get("workflow_state"):
@@ -5009,6 +5040,8 @@ def api_rez_runner_read(request: RunnerReadRequest, http_request: Request, autho
         )
     else:
         result = _runner_read(paths(), request.action, payload, principal.org_id, timeout=timeout)
+    # A device read is not authoritative for control-plane history. Never echo its reserved field.
+    result.pop("_rez_outcomes", None)
     if request.action == "rez_refresh_targeted" and result.get("ok"):
         result["network_model_observations_recorded"] = _record_rez_refresh_observations(
             store,
@@ -5021,6 +5054,22 @@ def api_rez_runner_read(request: RunnerReadRequest, http_request: Request, autho
             runner_id=str(result.get("_runner_id") or ""),
             result=result,
         )
+        if (http_request.headers.get("x-rezonance-org-id") and principal.user_id
+                and principal.has_role("operator") and principal.kind == "system"
+                and request.include_change_history and payload.get("environment_id")
+                and target_runner_id and result.get("_runner_id") == target_runner_id):
+            try:
+                targets = sorted(set(payload["devices"]) & set(result["refreshed"]) & set(result["device_states"]))
+                history = store.rez_outcomes(principal.org_id, principal.user_id, payload["environment_id"],
+                                             target_runner_id, targets)
+                if history:
+                    result["_rez_outcomes"] = dict(org=principal.org_id, actor=principal.user_id,
+                        environment=payload["environment_id"], runner=target_runner_id,
+                        refresh=result["_job_id"], changes=history)
+            except Exception as exc:
+                # History unavailability must not turn a successful read into a failed investigation.
+                import logging
+                logging.getLogger(__name__).warning("Change history unavailable: %s", type(exc).__name__)
     if request.action == "rez_discover_network":
         result["candidate_disposition"] = {
             "status": "review_required",
@@ -6542,16 +6591,36 @@ def _persist_intent_verification(
 @app.post("/api/verify/intent")
 def api_verify_intent(request: IntentPathRequest, http_request: Request) -> dict[str, object]:
     p = paths()
+    bound = None
+    if request.change_id:
+        store = PlatformStore(p)
+        if store.rez_proposal(request.change_id):
+            change = store.get_change(request.change_id)
+            if change.org_id != _request_principal(http_request).org_id:
+                raise HTTPException(status_code=404, detail="Unknown change.")
+            if (change.workflow_state not in {"rollback_available", "verified", "completed"}
+                    or request.intent_path != change.intent_path or request.device_id != change.device_id):
+                raise HTTPException(status_code=409, detail="Verify only the applied revision and target.")
+            try:
+                digest, bound, _ = JobRunner(p, store).review(change, verify=True)
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                raise HTTPException(status_code=409, detail="No matching reviewed apply.") from exc
     if execution_mode() == "runner":
-        intent_yaml = Path(request.intent_path).read_text(encoding="utf-8")
+        intent_yaml = bound.payload["intent_yaml"] if bound else Path(request.intent_path).read_text(encoding="utf-8")
         payload = {
             "intent_yaml": intent_yaml,
             "device_id": request.device_id,
             "present": True,
             "_progress_change_id": request.change_id,
         }
-        result = _runner_read(p, "verify", payload, _request_principal(http_request).org_id)
+        result = _runner_read(p, "verify", payload, _request_principal(http_request).org_id,
+                              **({"target_runner_id": bound.claimed_by} if bound else {}))
+        if bound and (store.get_change(change.id) != change or (result.get("ok") and (
+                result.get("_runner_id") != bound.claimed_by or result.get("device_id") != change.device_id))):
+            raise HTTPException(status_code=409, detail="Verification no longer matches this apply.")
         verification = dict(result.get("verification") or result)
+        if bound:
+            verification.update(review_digest=digest, apply_job_id=change.last_job_id, read_job_id=result.get("_job_id"))
         verification.setdefault("ok", result.get("ok"))
         model_lifecycle = _persist_intent_verification(
             PlatformStore(p),
@@ -7005,6 +7074,17 @@ def api_change_approve(change_id: str, request: ApproveRequest, http_request: Re
         change.created_by_user_id,
         approval_mode,
     )
+    reviewed = None
+    receipt = {}
+    if store.rez_proposal(change_id) is not None or request.expected_intent_digest is not None:
+        try:
+            digest, proof, _ = JobRunner(p, store).review(change)
+            if request.expected_intent_digest != digest:
+                raise ValueError("Review mismatch")
+        except (ValueError, KeyError, OSError, TypeError) as exc:
+            raise HTTPException(status_code=409, detail="Review the current plan and dry run before approval.") from exc
+        reviewed = (change, proof, digest)
+        receipt = {"review_digest": digest, "dry_run_job_id": proof.id}
     try:
         model_approvals = approve_change_candidates(
             NetworkModelRepository(store),
@@ -7018,26 +7098,31 @@ def api_change_approve(change_id: str, request: ApproveRequest, http_request: Re
             status_code=409,
             detail=f"Network Model approval failed; the device change remains locked: {exc}",
         ) from exc
-    store.record_workflow_event(
-        change_id, "approve", change.workflow_state, "approved",
-        (
-            f"Approved by {approver} under the Community operator-confirmed policy."
-            if operator_self_approval
-            else f"Approved by {approver} (requester: {change.requested_by})."
-        ),
-        {
-            "approved_by": approver,
-            "approved_by_user_id": principal.user_id,
-            "requested_by": change.requested_by,
-            "requested_by_user_id": change.created_by_user_id,
-            "approval_mode": approval_mode,
-            "operator_acknowledged": approval_mode == "operator_confirmed",
-            "self_approval": operator_self_approval,
-            "network_model_revisions": [
-                item["revision"]["revision_id"] for item in model_approvals
-            ],
-        },
-    )
+    try:
+        store.record_workflow_event(
+            change_id, "approve", change.workflow_state, "approved",
+            (
+                f"Approved by {approver} under the Community operator-confirmed policy."
+                if operator_self_approval
+                else f"Approved by {approver} (requester: {change.requested_by})."
+            ),
+            {
+                **receipt,
+                "approved_by": approver,
+                "approved_by_user_id": principal.user_id,
+                "requested_by": change.requested_by,
+                "requested_by_user_id": change.created_by_user_id,
+                "approval_mode": approval_mode,
+                "operator_acknowledged": approval_mode == "operator_confirmed",
+                "self_approval": operator_self_approval,
+                "network_model_revisions": [
+                    item["revision"]["revision_id"] for item in model_approvals
+                ],
+            },
+            reviewed=reviewed,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="Review changed during approval. Refresh the plan.") from exc
     return {"ok": True, "change": record_to_dict(store.get_change(change_id)),
             "approved_by": approver,
             "approved_by_user_id": principal.user_id,
@@ -7951,6 +8036,7 @@ def api_change_from_rca(request: RcaRemediationProposalRequest, http_request: Re
             "risk_assessment": risk_assessment,
         },
     }
+    evidence["review_revision"] = proposal_revision(evidence, request.verification_checks)
     workflow = state_after_static_validation(pipeline.status == "pass")
     store.update_change(
         change.id,
@@ -8210,6 +8296,7 @@ def api_complete_rca_draft(
             "validation_status": pipeline.status,
             "rollback_status": risk_assessment.get("rollback_status"),
             "rollback_risk_accepted": evidence["rollback_risk_accepted"],
+            "review_revision": proposal_revision(evidence, completed.verification_checks),
             "device_write_performed": False,
         },
     )
@@ -8471,7 +8558,25 @@ def api_change_record(change_id: str, request: Request) -> dict[str, object]:
         else {}
     )
 
+    review_required = store.rez_proposal(change_id) is not None
+    review_digest = None
+    review_checks = []
+    if review_required and change.workflow_state in {"dry_run_passed", "approved"}:
+        try:
+            digest, proof, bound = JobRunner(p, store).review(change)
+            # Display the very same snapshot used to issue the review, not a newer file
+            # or a proof chosen by position in the tenant's recent job list.
+            jobs.insert(0, record_to_dict(proof))
+            render = {"config": bound["commands"]}
+            rollback_plan = {"commands": bound["rollback"]}
+            review_checks = bound["verification"]
+            review_digest = digest
+        except (ValueError, KeyError, OSError, TypeError):
+            pass  # Keep evidence inspectable, but never issue a review for a changed plan.
     return {
+        "review_required": review_required,
+        "review_digest": review_digest,
+        "review_checks": review_checks,
         "ok": True,
         "change_id": change_id,
         "rez_change_id": change_dict.get("rez_change_id"),
