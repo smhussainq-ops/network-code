@@ -7,6 +7,7 @@ from ipaddress import ip_address
 from ipaddress import ip_network
 from pathlib import Path
 
+from netcode.acl_evidence import check_render
 from netcode.change_types import redistribution_items, spec_for
 from netcode.config_policy import prohibited_custom_config_lines
 from netcode.inventory import Inventory
@@ -428,6 +429,10 @@ class StaticValidator:
         )
 
     def _acl_policy(self, intent: AclRuleIntent, render: RenderResult) -> CheckResult:
+        try:
+            check_render(intent.acl, render.config)
+        except ValueError as exc:
+            return self._fail("acl_policy", "ACL Policy", str(exc))
         if intent.acl.sequence < 1 or intent.acl.sequence > 9999:
             return self._fail("acl_policy", "ACL Policy", "ACL sequence must be between 1 and 9999.", sequence=intent.acl.sequence)
         if intent.acl.destination_port and intent.acl.protocol not in {"tcp", "udp"}:

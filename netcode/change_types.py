@@ -560,10 +560,10 @@ register(ChangeTypeSpec(
     title=lambda i: f"Update ACL {i.acl.name} sequence {i.acl.sequence}",
     slug=lambda i: f"{i.site}-acl-{safe_name(i.acl.name)}-{i.acl.sequence}",
     rollback=lambda i: f"ip access-list {i.acl.name}\n   no {i.acl.sequence}\n",
-    rollback_confidence=lambda i: {"level": "medium", "reason": "Removes this sequence; does not restore a rule it may have replaced."},
+    rollback_confidence=lambda i: {"level": "medium", "reason": "Adds to an existing ACL only. Rollback removes this rule after checking for intervening changes."},
     blast_objects=lambda i: [f"ACL {i.acl.name} sequence {i.acl.sequence}"],
     checks=lambda i: {
-        "pre": [{"id": "acl_sequence_absent", "description": f"ACL {i.acl.name} sequence {i.acl.sequence} is not already in use.", "executable": False, "note": "Live pre-check not wired yet."}],
+        "pre": [{"id": "acl_sequence_absent", "description": f"ACL {i.acl.name} exists and sequence {i.acl.sequence} is unused.", "executable": True}],
         "post": [{"id": "running_config_contains", "description": f"Running config contains the ACL {i.acl.name} rule.", "executable": True}],
     },
     verification_hint=lambda i: {"check": "running_config_contains", "params": {"section": f"ip access-list {i.acl.name}"}},

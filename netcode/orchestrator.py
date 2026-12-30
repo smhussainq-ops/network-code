@@ -39,7 +39,7 @@ def create_add_vlan_intent(
     data = {
         "change_type": "add_vlan",
         "site": site,
-        "targets": {"device_ids": [device_id], "device_group": "access-switches"},
+        "targets": {"device_ids": [device_id]},
         "vlan": {
             "id": vlan_id,
             "name": name,
@@ -50,7 +50,7 @@ def create_add_vlan_intent(
         "policy": {"pci_reachable": pci_reachable, "internet_reachable": True},
         "metadata": {"requested_by": requested_by, "learning_mode": True},
     }
-    filename = f"{site}-add-vlan-{vlan_id}.yaml"
+    filename = f"{site}-add-vlan-{vlan_id}-{uuid.uuid4().hex[:12]}.yaml"
     path = paths.intents / site / filename
     write_yaml(path, data)
     return path
@@ -65,7 +65,8 @@ def create_desired_state_intent(
     values: dict[str, Any],
 ) -> Path:
     ensure_initialized(paths)
-    targets = {"device_ids": [device_id], "device_group": values.get("device_group", "access-switches")}
+    # A fleet resolves its group before creating one intent per member.
+    targets = {"device_ids": [device_id]}
     metadata = {
         "requested_by": requested_by,
         "ticket_id": values.get("ticket_id") or None,

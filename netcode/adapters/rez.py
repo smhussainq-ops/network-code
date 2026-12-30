@@ -9,10 +9,14 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import importlib.machinery
+import importlib.util
 import inspect
 import os
 import sys
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -57,16 +61,76 @@ READ_TRANSPORTS: dict[str, tuple[str, ...]] = {
 }
 
 
+_DRIVER_IMPORT_LOCK = threading.RLock()
+
+
+@contextmanager
+def _driver_package(root: Path, *, persistent: bool):
+    """Resolve absolute drivers.* imports from one package, including PEP 420 runtimes."""
+    with _DRIVER_IMPORT_LOCK:
+        package = root / "drivers"
+        if not (package / "collector.py").is_file():
+            raise ImportError("Selected Rez runtime has no driver registry")
+        spec = importlib.machinery.PathFinder.find_spec("drivers", [str(root)])
+        if spec is None or spec.submodule_search_locations is None:
+            raise ImportError("Selected Rez runtime has no drivers package")
+        previous = {
+            name: module for name, module in sys.modules.copy().items()
+            if name == "drivers" or name.startswith("drivers.")
+        }
+        if persistent and previous:
+            # Runtime readers may import helpers later. Never replace another
+            # process-wide runtime underneath an active collection.
+            package_paths = getattr(previous.get("drivers"), "__path__", ())
+            if {Path(p).resolve() for p in package_paths} != {package} or any(
+                not Path(source).resolve().is_relative_to(package)
+                for mod in previous.values() if (source := getattr(mod, "__file__", None))
+            ):
+                raise ImportError("Another Rez driver runtime is already loaded")
+            yield
+            return
+        previous_path = sys.path
+        keep = False
+        try:
+            # A regular package elsewhere would otherwise shadow a namespace package,
+            # even when the desired root appears first on sys.path.
+            sys.path = [str(root), *previous_path]
+            for name in previous:
+                sys.modules.pop(name, None)
+            module = importlib.util.module_from_spec(spec)
+            module.__path__ = [str(package)]
+            sys.modules["drivers"] = module
+            if spec.loader is not None:
+                spec.loader.exec_module(module)
+            yield
+            keep = persistent
+        finally:
+            sys.path = previous_path
+            if keep:
+                if str(root) not in sys.path:
+                    sys.path.append(str(root))
+            else:
+                for name in tuple(sys.modules):
+                    if name == "drivers" or name.startswith("drivers."):
+                        sys.modules.pop(name, None)
+                sys.modules.update(previous)
+
+
 class RezAdapterBridge:
     def __init__(self, root: str | Path | None = None):
         self.root = Path(root or self._default_root()).expanduser()
+        self._runtime_default = root is None
         self._driver_map: dict[str, Any] | None = None
         self._error: str | None = None
+        self._configured_reader = None
+        self._configured_error = "configured-state reader is unavailable"
 
     def _default_root(self) -> Path:
+        pinned = os.environ.get("NETCODE_REZ_ROOT", "").strip()
+        if pinned:
+            return Path(pinned)
         checkout_root = Path(__file__).resolve().parents[3]
         candidates = [
-            os.environ.get("NETCODE_REZ_ROOT"),
             checkout_root / "resonance-core",
             "/Users/syedhussain/Dev/Claude/resonance-core",
             "/home/syedhussain/resonance-core",
@@ -85,13 +149,14 @@ class RezAdapterBridge:
             self._error = f"Rez root not found: {self.root}"
             self._driver_map = {}
             return self._driver_map
-        root_str = str(self.root)
-        if root_str not in sys.path:
-            sys.path.insert(0, root_str)
         try:
-            self._clear_stale_driver_modules()
-            collector = importlib.import_module("drivers.collector")
-            self._driver_map = dict(getattr(collector, "DRIVER_MAP"))
+            with _driver_package(self.root.resolve(), persistent=self._runtime_default):
+                collector = importlib.import_module("drivers.collector")
+                try:
+                    self._configured_reader = importlib.import_module("drivers.configured_state").collect_configured_state
+                except Exception as exc:
+                    self._configured_error = f"{type(exc).__name__}: {exc}"
+                self._driver_map = dict(collector.DRIVER_MAP)
             self._error = None
         except Exception as exc:
             self._driver_map = {}
@@ -110,21 +175,6 @@ class RezAdapterBridge:
         if not platform or platform in {"auto", "autodetect", "detect"}:
             return ""
         return PLATFORM_ALIASES.get(platform, platform)
-
-    def _clear_stale_driver_modules(self) -> None:
-        """Avoid reusing a previously imported Rez drivers package from another root."""
-        root = self.root.resolve()
-        for module_name in ("drivers.configured_state", "drivers.collector", "drivers"):
-            module = sys.modules.get(module_name)
-            module_file = getattr(module, "__file__", None) if module else None
-            if not module_file:
-                continue
-            try:
-                module_path = Path(module_file).resolve()
-            except OSError:
-                continue
-            if not module_path.is_relative_to(root):
-                sys.modules.pop(module_name, None)
 
     def summary(self) -> dict[str, object]:
         driver_map = self._load_driver_map()
@@ -332,8 +382,9 @@ class RezAdapterBridge:
                 # read session is still open. Raw configuration and secrets do
                 # not cross the connector boundary.
                 try:
-                    configured_module = importlib.import_module("drivers.configured_state")
-                    configured_state = await configured_module.collect_configured_state(
+                    if self._configured_reader is None:
+                        raise ImportError(self._configured_error)
+                    configured_state = await self._configured_reader(
                         platform,
                         driver,
                         state_payload,

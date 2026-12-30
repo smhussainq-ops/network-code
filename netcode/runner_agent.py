@@ -1225,6 +1225,18 @@ def _recover_reviewed_apply(job, device, intent, render, progress):
             "evidence": evidence}
 
 
+def _matches_reviewed_device(device: Any, expected: dict[str, Any]) -> bool:
+    from netcode.adapters.registry import AdapterRegistry
+
+    normalize = AdapterRegistry.normalize_execution_platform
+    return (
+        device.id.casefold() == str(expected.get("id") or "").casefold()
+        and device.host.casefold() == str(expected.get("host") or "").casefold()
+        and device.port == expected.get("port")
+        and normalize(device.platform) == normalize(str(expected.get("platform") or ""))
+    )
+
+
 def _execute_job_inner(
     job: dict[str, Any],
     progress: Callable[[dict[str, Any]], None] | None = None,
@@ -1307,6 +1319,12 @@ def _execute_job_inner(
         if reviewed:
             return mismatch()
         raise
+    if not _matches_reviewed_device(device, device_spec):
+        return {"status": "fail", "action": action, "device_id": device_id,
+                "message": "Local inventory differs from the reviewed device. Recheck inventory and dry-run."}
+    if render.config != payload.get("rendered_config"):
+        return {"status": "fail", "action": action, "device_id": device_id,
+                "message": "Connector template output differs from the reviewed commands. Refresh and dry-run."}
 
     # Second safety gate: local fail-closed policy re-check. A compromised control
     # plane cannot make the runner push forbidden config — the runner's OWN
@@ -1860,9 +1878,13 @@ def _execute_rez_ssh_command(payload: dict[str, Any]) -> dict[str, Any]:
             pass
         if _netmiko_device_type(device.platform) in {"arista_eos", "cisco_ios", "cisco_xe", "cisco_nxos"}:
             try:
-                conn.send_command_timing("terminal length 0", strip_prompt=False, strip_command=False, read_timeout=10)
+                # Wait for the device prompt, not a fixed quiet interval on every read.
+                conn.send_command("terminal length 0", strip_prompt=False, strip_command=False, read_timeout=3)
             except Exception:
-                pass
+                try:
+                    conn.send_command_timing("terminal length 0", strip_prompt=False, strip_command=False, read_timeout=10)
+                except Exception:
+                    pass
         try:
             output = conn.send_command(command, strip_prompt=False, strip_command=False, read_timeout=30)
         except Exception:
@@ -3177,6 +3199,8 @@ def _execute_read_inner(
         device = inv.find_device(str(device_id or ""))
         if not device:
             return {"ok": False, "error": f"Device {device_id} not in runner inventory."}
+        if "applied_device" in payload and not _matches_reviewed_device(device, payload["applied_device"]):
+            return {"ok": False, "error": "Local verification target differs from the applied device."}
         adapter = AristaEOSLabAdapter(device, progress=progress, operation="verify")
         try:
             adapter.connect()

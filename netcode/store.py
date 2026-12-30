@@ -1447,6 +1447,16 @@ class PlatformStore:
         total = int(count_row["total"]) if count_row else 0
         return [self._change(row) for row in rows], total
 
+    def latest_change_job(self, org_id: str, change_id: str, action: str) -> JobRecord | None:
+        """Find the actual last attempt, regardless of other traffic on this tenant."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE org_id = ? AND change_id = ? AND action = ? "
+                "ORDER BY created_at DESC, id DESC LIMIT 1",
+                (org_id, change_id, action),
+            ).fetchone()
+        return self._job(row) if row is not None else None
+
     def list_jobs(self, limit: int = 50, org_id: str | None = None) -> list[JobRecord]:
         with self._connect() as conn:
             if org_id is None:
@@ -2529,6 +2539,35 @@ class PlatformStore:
     def normalize_device_identifier(value: Any) -> str:
         return str(value or "").strip().lower()
 
+    @staticmethod
+    def _same_inventory(conn: _EngineConn, runner: RunnerRecord, devices: dict[str, dict[str, Any]]) -> bool:
+        scope = (runner.org_id, runner.id)
+        rows = conn.execute(
+            "SELECT * FROM device_catalog WHERE org_id = ? AND runner_id = ?", scope
+        ).fetchall()
+        if not rows or len(rows) != len(devices):
+            return False
+        for row in rows:
+            device = devices.get(row["canonical_id"])
+            if not device or row["runner_pool"] != runner.pool or row["source"] != "runner_inventory":
+                return False
+            for field, value in device.items():
+                if field == "aliases":
+                    continue
+                if field in ("groups", "location", "management"):
+                    if json.loads(row[field + "_json"]) != value:
+                        return False
+                elif row[field] != value:
+                    return False
+        aliases = conn.execute(
+            "SELECT a.alias, a.canonical_id FROM device_aliases a JOIN device_catalog d "
+            "ON d.org_id = a.org_id AND d.canonical_id = a.canonical_id "
+            "WHERE d.org_id = ? AND d.runner_id = ?", scope
+        ).fetchall()
+        return {(a["alias"], a["canonical_id"]) for a in aliases} == {
+            (alias, key) for key, device in devices.items() for alias in device["aliases"]
+        }
+
     def sync_runner_devices(
         self,
         runner: RunnerRecord,
@@ -2536,6 +2575,7 @@ class PlatformStore:
         *,
         revision: str,
         replace: bool = True,
+        preserve_existing: bool = False,
     ) -> dict[str, Any]:
         """Persist public runner inventory metadata without accepting credentials."""
         normalized: dict[str, dict[str, Any]] = {}
@@ -2596,6 +2636,25 @@ class PlatformStore:
         now = utc_now()
         conflicts: list[dict[str, str]] = []
         with self._connect() as conn:
+            # A revision is a connector claim, not proof of an exact catalog match.
+            if preserve_existing:
+                matched = (
+                    replace and revision and revision == runner.inventory_revision
+                    and len(normalized) == len(devices) and self._same_inventory(conn, runner, normalized)
+                )
+                if not matched:
+                    raise ValueError("Catalog preservation requires an identical full inventory; review the change first.")
+                conn.execute(
+                    "UPDATE device_catalog SET last_seen = ? WHERE org_id = ? AND runner_id = ?",
+                    (now, runner.org_id, runner.id),
+                )
+                conn.execute(
+                    "UPDATE runners SET device_count = ?, last_seen = ?, "
+                    "status = CASE WHEN drain_requested = 1 THEN 'draining' ELSE 'online' END "
+                    "WHERE id = ? AND org_id = ? AND revoked_at IS NULL",
+                    (len(normalized), now, runner.id, runner.org_id),
+                )
+                return {"revision": revision, "device_count": len(normalized), "conflicts": []}
             if replace:
                 conn.execute(
                     "DELETE FROM device_aliases WHERE org_id = ? AND canonical_id IN "

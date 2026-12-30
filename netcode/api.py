@@ -12,6 +12,7 @@ import re
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from ipaddress import ip_network
 from pathlib import Path
@@ -100,7 +101,7 @@ from netcode.fleet import (
 from netcode.gitops import gitops_plan
 from netcode.inventory import Inventory
 from netcode.intent_utils import lab_write_supported, plan_metadata, production_write_supported, rollback_config
-from netcode.jobs import JobRunner, execution_mode, proposal_revision, runner_pool
+from netcode.jobs import JobRunner, execution_mode, proposal_revision, reviewed_target, runner_pool, verification_target
 from netcode.lab import AristaEOSLabAdapter, lab_status, run_arista_end_to_end, run_lab_action
 from netcode.legal import privacy_notice_url, software_agreement
 from netcode.auth import (
@@ -192,7 +193,7 @@ from netcode.verification import verify_state, verify_vlan_state
 from netcode.windows_runner_package import PACKAGE_VERSION, build_windows_runner_package, package_manifest
 from netcode.workflow import state_after_lab_action, state_after_static_validation, workflow_snapshot
 from netcode.workflow_packs import entitled_change_types, workflow_pack_catalog
-from netcode.yamlio import write_yaml
+from netcode.yamlio import dumps_yaml, write_yaml
 
 
 class AddVlanRequest(BaseModel):
@@ -899,6 +900,34 @@ def _require_confirmed_rca_provenance(request: RcaRemediationProposalRequest) ->
             )
 
 
+def _catalog_review_target(request, store, org_id, active):
+    """Recheck the signed catalog identity. Inventory is not approved intent."""
+    target = request.target_device.strip()
+    binding = request.evidence_contract.get("catalog_review")
+    proposed = request.proposed_intent
+    row = store.resolve_device(org_id, target) if target else None
+    if (not row or not isinstance(binding, dict) or not _is_agent_review_draft(request)
+            or request.model_revision_id.strip() or request.evidence_contract.get("model_revision_id") != ""
+            or request.evidence_contract.get("agent_evidence_backed") is not True
+            or request.evidence_contract.get("sufficient_for_execution") is not False
+            or proposed.get("targets") != {"device_ids": [target]}):
+        raise HTTPException(status_code=409, detail="A catalog review requires one signed, non-executable target.")
+    current = {k: str(row.get(k) or "").strip() for k in ("canonical_id", "runner_id", "site", "platform")}
+    if (current != binding or current["canonical_id"] != target or proposed.get("site") != current["site"]
+            or any(v.lower() in {"", "unknown", "unassigned", "unspecified"} for v in current.values())):
+        raise HTTPException(status_code=409, detail="The connector inventory changed. Review the exact target again.")
+    if active:
+        sites = (active.get("model") or {}).get("sites") or {}
+        matches = [site for site, data in sites.items() if target in (data.get("devices") or {})]
+        if (active.get("status") != "active" or not active.get("revision_id")
+                or matches != [current["site"]]):
+            raise HTTPException(status_code=409, detail="The approved site does not uniquely identify this device.")
+        platform = sites[matches[0]]["devices"][target].get("platform")
+        if not platform or platform.lower() != current["platform"].lower():
+            raise HTTPException(status_code=409, detail="The model and connector disagree on target platform.")
+    return current["platform"].lower()
+
+
 def _require_agent_recommendation_evidence(
     request: RcaRemediationProposalRequest,
     *,
@@ -1079,7 +1108,7 @@ def _require_agent_recommendation_evidence(
     revision_id = request.model_revision_id.strip()
     if (
         not environment_id
-        or not revision_id
+        or (not revision_id and "catalog_review" not in proof)
         or str(proof.get("environment_id") or "").strip() != environment_id
         or str(proof.get("model_revision_id") or "").strip() != revision_id
     ):
@@ -1121,6 +1150,8 @@ def _require_agent_recommendation_evidence(
         )
 
     active = NetworkModelRepository(store).active_revision(org_id, environment_id)
+    if "catalog_review" in proof:
+        return _catalog_review_target(request, store, org_id, active)
     if (
         not active
         or active.get("status") != "active"
@@ -1470,6 +1501,8 @@ def _existing_agent_recommendation_change(
         if (
             str(result.get("incident_id") or "").strip()
             == request.incident_id.strip()
+            and all(proof.get(key) == request.evidence_contract.get(key)
+                    for key in ("org_id", "environment_id", "model_revision_id", "catalog_review"))
             and hmac.compare_digest(
                 str(proof.get("recommendation_fingerprint") or "").strip(),
                 fingerprint,
@@ -4510,7 +4543,16 @@ def api_runner_inventory_sync(
         [str(item.get("id") or "") for item in public],
         replace_runner_id=runner.id if request.replace else None,
     )
-    synced = store.sync_runner_devices(runner, public, revision=request.revision.strip(), replace=request.replace)
+    preserve = os.environ.get("NETCODE_PRESERVE_RECONNECT_CATALOG") == "1"
+    try:
+        synced = store.sync_runner_devices(
+            runner, public, revision=request.revision.strip(), replace=request.replace,
+            preserve_existing=preserve,
+        )
+    except ValueError as exc:
+        if not preserve:
+            raise
+        raise HTTPException(status_code=409, detail="Inventory differs; current catalog retained for review.") from exc
     return {"ok": True, "runner_id": runner.id, "pool": runner.pool, **synced}
 
 
@@ -6610,15 +6652,18 @@ def api_verify_intent(request: IntentPathRequest, http_request: Request) -> dict
     bound = None
     if request.change_id:
         store = PlatformStore(p)
+        try:
+            change = store.get_change(request.change_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Unknown change.") from exc
         if consent(store, request.change_id):
-            scoped = store.get_change(request.change_id)
+            scoped = change
             if (scoped.org_id != _request_principal(http_request).org_id or scoped.device_id != request.device_id
                     or scoped.intent_path != request.intent_path
                     or scoped.workflow_state not in {"rollback_available", "verified", "completed"}):
                 # Safety: conflict, never verify a different device or stale operation.
                 raise HTTPException(status_code=409, detail="Verify the exact applied device and plan.")
         if store.rez_proposal(request.change_id):
-            change = store.get_change(request.change_id)
             if change.org_id != _request_principal(http_request).org_id:
                 raise HTTPException(status_code=404, detail="Unknown change.")
             if (change.workflow_state not in {"rollback_available", "verified", "completed"}
@@ -6628,6 +6673,13 @@ def api_verify_intent(request: IntentPathRequest, http_request: Request) -> dict
                 digest, bound, _ = JobRunner(p, store).review(change, verify=True)
             except (ValueError, KeyError, TypeError, OSError) as exc:
                 raise HTTPException(status_code=409, detail="No matching reviewed apply.") from exc
+        try:
+            target = reviewed_target(
+                change, _request_principal(http_request).org_id, Path(request.intent_path), request.device_id
+            )
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail="Verification must match the reviewed change.") from exc
+        request = request.model_copy(update={"device_id": target})
     if execution_mode() == "runner":
         intent_yaml = bound.payload["intent_yaml"] if bound else Path(request.intent_path).read_text(encoding="utf-8")
         payload = {
@@ -6636,8 +6688,14 @@ def api_verify_intent(request: IntentPathRequest, http_request: Request) -> dict
             "present": True,
             "_progress_change_id": request.change_id,
         }
-        result = _runner_read(p, "verify", payload, _request_principal(http_request).org_id,
-                              **({"target_runner_id": bound.claimed_by} if bound else {}))
+        try:
+            assigned = verification_target(store, change, payload) if request.change_id else None
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if bound and assigned != bound.claimed_by:
+            raise HTTPException(status_code=409, detail="Verification must use the executing connector.")
+        route = {"target_runner_id": assigned} if assigned else {}
+        result = _runner_read(p, "verify", payload, _request_principal(http_request).org_id, **route)
         if request.change_id and consent(store, request.change_id) and result.get("device_id") != request.device_id:
             # Safety: mismatched reads are not proof.
             raise HTTPException(status_code=409, detail="Verification device mismatch.")
@@ -7754,7 +7812,8 @@ def api_change_from_rca(request: RcaRemediationProposalRequest, http_request: Re
     requested_by = request.requested_by.strip() or "rez-rca"
     environment_id = request.environment_id.strip()
     model_revision_id = request.model_revision_id.strip()
-    if bool(environment_id) != bool(model_revision_id):
+    catalog_review = _is_agent_review_draft(request) and "catalog_review" in request.evidence_contract
+    if bool(environment_id) != bool(model_revision_id) and not catalog_review:
         raise HTTPException(
             status_code=400,
             detail="environment_id and model_revision_id must be supplied together.",
@@ -8097,6 +8156,18 @@ def api_change_from_rca(request: RcaRemediationProposalRequest, http_request: Re
     }
 
 
+class _CompletionScope:
+    """Expose the pending file to the model compiler without publishing it as approved."""
+
+    def __init__(self, change: ChangeRecord, path: Path):
+        self.change = replace(change, intent_path=str(path))
+
+    def get_change(self, change_id: str) -> ChangeRecord:
+        if change_id != self.change.id:
+            raise NetworkModelError("The completed plan belongs to a different change.")
+        return self.change
+
+
 @app.post("/api/change/{change_id}/complete-rca-draft")
 def api_complete_rca_draft(
     change_id: str,
@@ -8156,6 +8227,16 @@ def api_complete_rca_draft(
     )
 
     proposed_intent = _safe_proposal_dict(request.proposed_intent)
+    approved_revision = original.model_revision_id
+    if "catalog_review" in original.evidence_contract:
+        active = NetworkModelRepository(store).active_revision(principal.org_id, original.environment_id)
+        if not active:
+            raise HTTPException(status_code=409, detail="Review and approve the current site baseline first.")
+        _catalog_review_target(original, store, principal.org_id, active)
+        if (proposed_intent.get("site") != original.proposed_intent.get("site")
+                or proposed_intent.get("targets") != original.proposed_intent.get("targets")):
+            raise HTTPException(status_code=409, detail="Engineer completion must retain the site and device.")
+        approved_revision = active["revision_id"]
     change_type = str(proposed_intent.get("change_type") or "").strip()
     if change_type not in _RCA_ALLOWED_CHANGE_TYPES:
         raise HTTPException(
@@ -8168,6 +8249,7 @@ def api_complete_rca_draft(
     completed_payload = original.model_dump(mode="json")
     completed_payload.update(
         {
+            "model_revision_id": approved_revision,
             "draft_mode": "executable",
             "suggested_pack": change_type,
             "proposed_intent": proposed_intent,
@@ -8213,8 +8295,10 @@ def api_complete_rca_draft(
             detail=f"Invalid completed remediation intent: {exc}",
         ) from exc
     review_intent_path = Path(change.intent_path)
+    # Concurrent completions must never overwrite another operator's compiled plan.
+    content_id = hashlib.sha256(dumps_yaml(intent).encode()).hexdigest()
     intent_path = review_intent_path.with_name(
-        f"{review_intent_path.stem}-completed{review_intent_path.suffix}"
+        f"{review_intent_path.stem}-{content_id}-completed{review_intent_path.suffix}"
     )
     write_yaml(intent_path, intent)
     pipeline = run_static_pipeline(
@@ -8235,7 +8319,7 @@ def api_complete_rca_draft(
         try:
             candidate = create_candidate_for_change_intent(
                 NetworkModelRepository(store),
-                store,
+                _CompletionScope(change, intent_path),
                 org_id=principal.org_id,
                 environment_id=completed.environment_id.strip(),
                 parent_revision_id=completed.model_revision_id.strip(),
