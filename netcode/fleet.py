@@ -33,6 +33,9 @@ from netcode.scale import rollout_plan
 from netcode.store import DEFAULT_ORG_ID, TERMINAL_JOB_STATUSES, PlatformStore, change_audit_id, record_to_dict
 from netcode.ui_config import configured_inventory_path
 from netcode.workflow import state_after_static_validation
+from netcode.intent_permanence import consent, decision, preview, require_current, target_ids
+from netcode.network_model_lifecycle import approve_change_candidates, activate_change_candidates
+from netcode.network_model_store import NetworkModelRepository
 
 # Per-action deadline for a queued runner job (connect + execute + report).
 JOB_WAIT_SECONDS = 300
@@ -286,6 +289,8 @@ def rollout_status(p: WorkspacePaths, rollout_id: str) -> dict[str, Any]:
     rollout["device_count"] = len(targets)
     from netcode.jobs import approval_required
     rollout["approval_required"] = approval_required()
+    if rollout["status"] == "planned" and not rollout.get("approved_by"):
+        rollout["intent_review"] = preview(store, rollout["org_id"], [t.get("change_id") for t in targets], rollout_id)
     return rollout
 
 
@@ -299,6 +304,8 @@ def approve_rollout(
     approval_mode: str = "two_person",
     operator_ack: bool = False,
     approved_by_user_id: str | None = None,
+    permanence: str = "temporary",
+    expected_model_digest: str | None = None,
 ) -> dict[str, Any]:
     store = PlatformStore(p)
     rollout = store.get_rollout(rollout_id)
@@ -319,13 +326,28 @@ def approve_rollout(
             "Community operator approval requires confirmation that the exact plan, "
             "dry-run sequence, and rollback were reviewed."
         )
-    rollout = store.approve_rollout(rollout_id, approver)
+    ids = target_ids(store, rollout_id)
+    if rollout.get("approved_by"):
+        if ids and all(
+            (receipt := store.review_receipt(cid)).get("rollout_id") == rollout_id
+            and receipt.get("approved_by") == approver and receipt.get("approved_by_user_id") == approved_by_user_id
+            and receipt.get("permanence") == permanence
+            and (receipt.get("intent_decision") or {}).get("digest") == expected_model_digest for cid in ids
+        ):
+            return rollout_status(p, rollout_id)
+        raise ValueError("The rollout already has a different decision.")
+    choice = decision(store, rollout["org_id"], ids, rollout_id, approver, approved_by_user_id,
+                      permanence, expected_model_digest)
+    if permanence == "permanent":
+        approve_change_candidates(NetworkModelRepository(store), org_id=rollout["org_id"],
+                                  change_id=next(iter(ids)), approved_by=approver, git_root=p.git_workspace)
+    receipts = []
     parent_audit_id = rez_change_id(rollout)
     for target in store.list_rollout_targets(rollout_id):
         if target.get("change_id"):
             change = store.get_change(str(target["change_id"]))
-            store.record_workflow_event(
-                str(target["change_id"]), "approve", change.workflow_state, change.workflow_state,
+            receipts.append((
+                change,
                 (
                     f"Approved via {parent_audit_id} by {approver} under the "
                     "Community operator-confirmed policy."
@@ -341,8 +363,10 @@ def approve_rollout(
                     "approval_mode": approval_mode,
                     "operator_acknowledged": approval_mode == "operator_confirmed",
                     "self_approval": self_approval,
+                    **choice,
                 },
-            )
+            ))
+    store.approve_rollout(rollout_id, approver, receipts=receipts)
     return rollout_status(p, rollout_id)
 
 
@@ -354,6 +378,17 @@ def start_rollout(p: WorkspacePaths, rollout_id: str) -> dict[str, Any]:
         raise ValueError(f"Rollout is '{rollout['status']}' — only a planned rollout can start.")
     if approval_required() and not rollout.get("approved_by"):
         raise ValueError("Approval gate: the licensed human-approval policy must be satisfied before this rollout can start.")
+    ids = target_ids(store, rollout_id)
+    if rollout.get("approved_by"):
+        targets = store.list_rollout_targets(rollout_id)
+        for target in targets:
+            change = store.get_change(target["change_id"])
+            receipt = store.review_receipt(change.id)
+            if (change.org_id != rollout["org_id"] or change.device_id != target["device_id"]
+                    or receipt.get("rollout_id") != rollout_id or receipt.get("approved_by") != rollout["approved_by"]):
+                raise ValueError("The fleet no longer matches its reviewed membership.")
+        if ids:
+            require_current(store, store.get_change(next(iter(ids))))
     with _THREADS_LOCK:
         existing = _ROLLOUT_THREADS.get(rollout_id)
         if existing and existing.is_alive():
@@ -550,8 +585,16 @@ def _run_rollout_safe(p: WorkspacePaths, rollout_id: str) -> None:
         _run_rollout(p, rollout_id)
     except Exception:  # noqa: BLE001 — a crashed orchestrator must read as halted, not running forever
         try:
-            PlatformStore(p).update_rollout(rollout_id, status="halted",
-                                            halt_reason=f"Orchestrator error: {traceback.format_exc(limit=2)}")
+            store = PlatformStore(p)
+            current = store.get_rollout(rollout_id)
+            if current["status"] == "completed":
+                # Device outcomes are final. Reconcile only the baseline, not the devices.
+                from netcode.network_model_lifecycle import reconcile_intent
+                reconcile_intent(store)
+                return
+            # Resource: bound the existing orchestrator error summary to its last two frames.
+            store.update_rollout(rollout_id, status="halted", expected_status=current["status"],
+                                 halt_reason=f"Orchestrator error: {traceback.format_exc(limit=2)}")
         except Exception:  # noqa: BLE001 — nothing left to do; reconcile-on-startup will catch it
             pass
 
@@ -599,6 +642,11 @@ def _run_rollout(p: WorkspacePaths, rollout_id: str) -> None:
     final = store.update_rollout(rollout_id, status="completed", expected_status="running")
     if final["status"] == "halt_requested":
         store.update_rollout(rollout_id, status="halted")
+    elif final["status"] == "completed" and targets:
+        cid = next(iter(targets))["change_id"]
+        if consent(store, cid):
+            activate_change_candidates(NetworkModelRepository(store), store, org_id=final["org_id"],
+                                       change_id=cid, actor="fleet-verifier", git_root=p.git_workspace)
 
 
 def _run_device(p: WorkspacePaths, store: PlatformStore, rollout_id: str, target: dict[str, Any]) -> bool:
@@ -659,7 +707,8 @@ def _inherit_rollout_approval(store: PlatformStore, rollout_id: str, change_id: 
         store.record_workflow_event(
             change_id, "approve", change.workflow_state, "approved",
             f"Apply authorized by {parent_audit_id} approval ({approver}).",
-            {"rollout_id": rollout_id, "rez_change_id": parent_audit_id, "approved_by": approver},
+            {**store.review_receipt(change_id), "rollout_id": rollout_id,
+             "rez_change_id": parent_audit_id, "approved_by": approver},
         )
 
 
@@ -736,6 +785,16 @@ def _verify_device(
     ok = bool(result.get("ok"))
     message = str(result.get("message") or result.get("error") or ("verified" if ok else "verification failed"))
     audit_evidence: dict[str, Any] = {"verify": result}
+    if consent(store, change_id):
+        applied = store.get_change(change_id)
+        stamp = require_current(store, applied)
+        proof = result.get("verification") or result
+        ok = (result.get("ok") is True and proof.get("ok", True) is True
+              and proof.get("status", "pass") == "pass" and not proof.get("quarantined")
+              and not result.get("quarantined") and applied.device_id == device_id
+              and (execution_mode() != "runner" or result.get("device_id") == device_id))
+        audit_evidence.update(ok=ok, intent_digest=stamp["digest"], apply_job_id=applied.last_job_id,
+                              read_job_id=result.get("_job_id"))
     if rollout_id:
         rollout = store.get_rollout(rollout_id)
         audit_evidence.update({"rollout_id": rollout_id, "rez_change_id": rez_change_id(rollout)})
@@ -774,6 +833,8 @@ def _read_and_wait(
         action,
         payload,
         change_id=change_id or "__read__",
+        target_runner_id=(store.get_job(store.get_change(change_id).last_job_id).claimed_by
+                          if change_id and action == "verify" and consent(store, change_id) else None),
     )
     if change_id:
         store.record_execution_event(
@@ -792,7 +853,10 @@ def _read_and_wait(
     while time.monotonic() < deadline:
         current = store.get_job(job.id)
         if current.status in TERMINAL_JOB_STATUSES:
-            return current.result or {"ok": current.status == "completed", "message": current.message}
+            result = current.result or {"ok": current.status == "completed", "message": current.message}
+            if change_id and action == "verify" and consent(store, change_id):
+                return {**result, "_job_id": current.id}
+            return result
         time.sleep(0.5)
     store.cancel_job_if_queued(job.id, f"read deadline: {action} exceeded {READ_WAIT_SECONDS}s")
     return {"ok": False, "error": f"No runner completed the {action} read within {READ_WAIT_SECONDS}s."}

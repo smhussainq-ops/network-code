@@ -496,6 +496,8 @@ def run_story(workspace: Path) -> dict[str, Any]:
         dry_run_job["id"],
         {
             "status": "pass",
+            "action": "dry-run",
+            "evidence": {"review_job_id": dry_run_job["id"]},
             "message": "EOS config session accepted the exact redistribution candidate and aborted without commit.",
             "device_id": "dc-core-01",
             "device_writes": "none",
@@ -503,14 +505,20 @@ def run_story(workspace: Path) -> dict[str, Any]:
     )
     require(store.get_change(remediation_change_id).workflow_state == "dry_run_passed", "remediation dry-run failed")
 
+    review = client.get(f"/api/change/{remediation_change_id}/record")
+    require(review.is_success, review.text)
+    record = review.json()
+    require(record["lab_proof"]["job_id"] == dry_run_job["id"], "review referenced another dry run")
+    require(bool(record["review_digest"]), "signed dry run did not produce a reviewable revision")
+    receipt = {"expected_intent_digest": record["review_digest"]}
     remediation_self_approval = client.post(
         f"/api/change/{remediation_change_id}/approve",
-        json={"approved_by": "marcus"},
+        json={**receipt, "approved_by": "marcus"},
     )
     require(remediation_self_approval.status_code == 400, "Marcus self-approved the remediation")
     remediation_approval = client.post(
         f"/api/change/{remediation_change_id}/approve",
-        json={"approved_by": "syed"},
+        json={**receipt, "approved_by": "syed"},
     )
     require(remediation_approval.status_code == 200, remediation_approval.text)
 
@@ -520,12 +528,21 @@ def run_story(workspace: Path) -> dict[str, Any]:
     )
     require(apply_response.status_code == 200 and apply_response.json().get("queued") is True, apply_response.text)
     apply_job = apply_response.json()["job"]
+    dispatch = store.get_job(apply_job["id"]).payload
+    require(dispatch["review_digest"] == record["review_digest"], "dispatch differs from reviewed revision")
+    require(dispatch["dry_run_job_id"] == dry_run_job["id"], "dispatch differs from reviewed dry run")
     sign_and_submit(
         store,
         runner,
         apply_job["id"],
         {
             "status": "pass",
+            "action": "apply",
+            "evidence": {
+                "review_job_id": apply_job["id"],
+                "review_digest": dispatch["review_digest"],
+                "dry_run_job_id": dispatch["dry_run_job_id"],
+            },
             "message": "Applied scoped OSPF-to-BGP redistribution for 10.204.20.0/24.",
             "device_id": "dc-core-01",
             "commands": [

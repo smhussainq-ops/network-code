@@ -207,6 +207,29 @@ def test_failed_or_unverified_change_cannot_promote_candidate(tmp_path: Path):
     assert repository.active_revision("org_default", "pilot-a")["revision_id"] == "baseline-001"
 
 
+def _device_receipt(store, change, operation):
+    state = "rolled_back" if operation == "rollback" else "rollback_available"
+    job = store.create_job(change.id, "lab_" + operation)
+    result = {"status": "pass", "device_id": change.device_id, "action": operation,
+              "evidence": {"verification": {"checked": True}}}
+    store.update_job(job.id, "completed", "simulator", result)
+    store.update_change(change.id, "completed", result, workflow_state=state)
+    store.record_workflow_event(change.id, operation, change.workflow_state, state, "simulator",
+                                {"job_id": job.id, "status": "completed"})
+    return job.id
+
+
+def _permanent_fixture(store, change):
+    from netcode.intent_permanence import decision, review
+    digest = review(store, change.org_id, [change.id])["digest"]
+    choice = decision(store, change.org_id, [change.id], "", "reviewer", None, "permanent", digest)
+    store.record_workflow_event(change.id, "approve", change.workflow_state, "approved", "human review",
+                                {"approved_by": "reviewer", **choice})
+    job_id = _device_receipt(store, change, "apply")
+    store.record_workflow_event(change.id, "verify", "rollback_available", "verified", "verified",
+                                {"ok": True, "intent_digest": digest, "apply_job_id": job_id})
+
+
 def test_verified_change_promotes_and_verified_rollback_restores_previous_model(tmp_path: Path):
     workspace, store, repository = _setup(tmp_path)
     repository.create_revision(_baseline(), created_by="marcus")
@@ -226,13 +249,13 @@ def test_verified_change_promotes_and_verified_rollback_restores_previous_model(
         created_by="marcus",
     )
     approve_with_git(repository, org_id="org_default", environment_id="pilot-a", revision_id="candidate-002", approved_by="reviewer", git_root=workspace.git_workspace)
-    store.update_change(change.id, "completed", {"verify": "pass"}, workflow_state="verified")
+    _permanent_fixture(store, change)
     activated = activate_verified_revision(repository, store, org_id="org_default", environment_id="pilot-a", revision_id="candidate-002", actor="reviewer", git_root=workspace.git_workspace)
 
     assert activated["revision"]["status"] == "active"
     assert repository.get_revision("org_default", "pilot-a", "baseline-001")["status"] == "superseded"
 
-    store.update_change(change.id, "completed", {"rollback": "pass"}, workflow_state="rolled_back")
+    _device_receipt(store, change, "rollback")
     restored = rollback_change_candidates(
         repository,
         store,
@@ -264,7 +287,7 @@ def test_model_rollback_rejects_unrelated_change_and_non_parent_target(tmp_path:
         created_by="marcus",
     )
     approve_with_git(repository, org_id="org_default", environment_id="pilot-a", revision_id="candidate-002", approved_by="reviewer", git_root=workspace.git_workspace)
-    store.update_change(change.id, "completed", {"verify": "pass"}, workflow_state="verified")
+    _permanent_fixture(store, change)
     activate_verified_revision(repository, store, org_id="org_default", environment_id="pilot-a", revision_id="candidate-002", actor="reviewer", git_root=workspace.git_workspace)
     unrelated = _change(store, workspace, "unrelated-rollback")
     store.update_change(unrelated.id, "completed", {"rollback": "pass"}, workflow_state="rolled_back")
@@ -291,13 +314,13 @@ def test_stale_change_rollback_is_blocked_after_newer_model_activation(tmp_path:
     first = _change(store, workspace, "first")
     create_candidate_from_change(repository, store, org_id="org_default", environment_id="pilot-a", parent_revision_id="baseline-001", revision_id="candidate-002", change_id=first.id, domains=["routing"], model_patch={"first": True}, created_by="marcus")
     approve_with_git(repository, org_id="org_default", environment_id="pilot-a", revision_id="candidate-002", approved_by="reviewer", git_root=workspace.git_workspace)
-    store.update_change(first.id, "completed", {"verify": "pass"}, workflow_state="verified")
+    _permanent_fixture(store, first)
     activate_verified_revision(repository, store, org_id="org_default", environment_id="pilot-a", revision_id="candidate-002", actor="reviewer", git_root=workspace.git_workspace)
 
     second = _change(store, workspace, "second")
     create_candidate_from_change(repository, store, org_id="org_default", environment_id="pilot-a", parent_revision_id="candidate-002", revision_id="candidate-003", change_id=second.id, domains=["routing"], model_patch={"second": True}, created_by="marcus")
     approve_with_git(repository, org_id="org_default", environment_id="pilot-a", revision_id="candidate-003", approved_by="reviewer", git_root=workspace.git_workspace)
-    store.update_change(second.id, "completed", {"verify": "pass"}, workflow_state="verified")
+    _permanent_fixture(store, second)
     activate_verified_revision(repository, store, org_id="org_default", environment_id="pilot-a", revision_id="candidate-003", actor="reviewer", git_root=workspace.git_workspace)
 
     with pytest.raises(NetworkModelError, match="superseded Network Model"):
@@ -385,10 +408,14 @@ def test_typed_change_lifecycle_uses_human_approval_and_live_verification(tmp_pa
     ]
 
     client = TestClient(api.app)
-    approval = client.post(f"/api/change/{change.id}/approve", json={"approved_by": "reviewer"})
+    preview = client.get(f"/api/change/{change.id}/record").json()["intent_review"]
+    approval = client.post(f"/api/change/{change.id}/approve", json={
+        "approved_by": "reviewer", "permanence": "permanent", "expected_model_digest": preview["digest"],
+    })
     assert approval.status_code == 200, approval.text
     assert repository.get_revision("org_default", "pilot-a", candidate["revision_id"])["status"] == "approved"
 
+    _device_receipt(store, change, "apply")
     lifecycle = api._persist_intent_verification(
         store,
         change_id=change.id,

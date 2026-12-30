@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from netcode.network_model import (
     assert_no_secrets,
@@ -654,6 +654,8 @@ class NetworkModelRepository:
         revision_id: str,
         *,
         allow_superseded: bool = False,
+        audit: tuple[str, str, dict[str, Any]] | None = None,
+        check: Callable[[], bool] | None = None,
         expected_current_revision_id: str | None = None,
     ) -> dict[str, Any]:
         revision = self.get_revision(org_id, environment_id, revision_id)
@@ -662,6 +664,14 @@ class NetworkModelRepository:
             raise ValueError(f"revision {revision_id} cannot become active from {revision['status']}")
         now = utc_now()
         with self.store._connect() as conn:
+            if check:
+                if self.store.engine == "sqlite":
+                    conn.execute("BEGIN IMMEDIATE")
+                else:
+                    conn.execute("SELECT * FROM network_model_heads WHERE org_id = ? AND environment_id = ? FOR UPDATE",
+                                 (org_id, environment_id))
+                if not check():
+                    raise ValueError("The reviewed receipts changed before activation.")
             head_advanced = False
             if expected_current_revision_id is not None:
                 moved = conn.execute(
@@ -716,6 +726,14 @@ class NetworkModelRepository:
                     DO UPDATE SET active_revision_id = ?, updated_at = ?
                     """,
                     (org_id, environment_id, revision_id, now, revision_id, now),
+                )
+            if audit:
+                kind, external_id, metadata = audit
+                conn.execute(
+                    "INSERT INTO network_model_links "
+                    "(org_id, environment_id, revision_id, link_type, external_id, metadata_json, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (org_id, environment_id, revision_id, kind, external_id, _json(metadata), now),
                 )
         return self.get_revision(org_id, environment_id, revision_id)
 

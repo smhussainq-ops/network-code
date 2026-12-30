@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import copy
 import hmac
+import logging
 import re
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from netcode.gitflow import commit_change_artifacts, materialize_model_revision, setup_git_workspace
@@ -16,6 +18,8 @@ from netcode.network_model import (
     utc_now,
 )
 from netcode.network_model_store import NetworkModelRepository
+from netcode.intent_permanence import checked_decision, consent, intent_hash
+from netcode.yamlio import read_yaml
 from netcode.store import PlatformStore
 
 
@@ -296,12 +300,21 @@ def create_candidate_for_change_set(
         )
     combined: dict[str, Any] = {}
     domains: set[str] = set()
-    for device_id in devices:
-        patch, patch_domains = model_patch_from_intent(intent, device_id=device_id)
+    for cid, device_id in zip(changes, devices, strict=True):
+        target = platform_store.get_change(cid)
+        if target.org_id != org_id or target.device_id != device_id:
+            raise NetworkModelError("Fleet change target mismatch.")
+        scoped = read_yaml(Path(target.intent_path))
+        if (_dict(scoped.get("targets")).get("device_ids") != [device_id]
+                or scoped.get("change_type") != intent.get("change_type")):
+            raise NetworkModelError("The fleet proposal does not match its per-device plan.")
+        patch, patch_domains = model_patch_from_intent(scoped, device_id=device_id)
+        if not patch_domains:
+            return None
         patch = _attach_operational_dependency(
             patch,
             _deep_merge(active["model"], combined),
-            intent,
+            scoped,
             device_id=device_id,
         )
         combined = _deep_merge(combined, patch)
@@ -325,6 +338,13 @@ def create_candidate_for_change_set(
             model_patch=combined,
             created_by=created_by,
         )
+    else:
+        existing_ids = {link["external_id"] for link in repository.list_links(org_id, environment_id, revision_id)
+                        if link["link_type"] == "change"}
+        if existing_ids != set(changes) or existing["model"] != _deep_merge(active["model"], combined):
+            raise NetworkModelError("Cannot replace the contents of an existing proposal.")
+        return existing
+    # Safety: the first device link was created with the revision.
     for change_id in changes[1:]:
         change = platform_store.get_change(change_id)
         if change.org_id != org_id:
@@ -335,7 +355,8 @@ def create_candidate_for_change_set(
             revision_id,
             link_type="change",
             external_id=change_id,
-            metadata={"workflow_state": change.workflow_state, "fleet": True},
+            metadata={"workflow_state": change.workflow_state, "fleet": True,
+                      "intent_hash": intent_hash(change), "device_id": change.device_id},
         )
     return existing
 
@@ -384,6 +405,9 @@ def activate_change_candidates(
     linked = repository.revisions_for_link(org_id, link_type="change", external_id=change_id)
     if len(linked) > 1:
         raise NetworkModelError("a single-device change may link to only one Network Model candidate")
+    stamp = consent(platform_store, change_id)
+    if not stamp:
+        return []
     activated: list[dict[str, Any]] = []
     for revision in linked:
         status = str(revision.get("status") or "")
@@ -400,8 +424,8 @@ def activate_change_candidates(
             pending = [
                 link["external_id"]
                 for link in change_links
-                if platform_store.get_change(link["external_id"]).workflow_state
-                not in VERIFIED_CHANGE_STATES
+                if not stamp["rollout_id"]
+                and platform_store.get_change(link["external_id"]).workflow_state not in VERIFIED_CHANGE_STATES
             ]
             if pending:
                 activated.append(
@@ -469,15 +493,29 @@ def rollback_change_candidates(
     superseded candidate is rejected because reverting it would discard newer
     approved intent.
     """
-    linked = assert_change_model_rollback_is_current(
-        repository,
-        org_id=org_id,
-        change_id=change_id,
-    )
+    linked = repository.revisions_for_link(org_id, link_type="change", external_id=change_id)
+    for item in linked:
+        if item["status"] == "superseded":
+            parent = repository.active_revision(org_id, item["environment_id"])
+            if parent and parent["revision_id"] == item["parent_revision_id"] and any(
+                link["link_type"] == "rollback_change"
+                and link["metadata"].get("from_revision") == item["revision_id"]
+                for link in repository.list_links(org_id, item["environment_id"], parent["revision_id"])
+            ):
+                return [{"revision": parent, "model_unchanged": True}]
+    assert_change_model_rollback_is_current(repository, org_id=org_id, change_id=change_id)
     restored: list[dict[str, Any]] = []
     for revision in linked:
         status = str(revision.get("status") or "")
         if status == "active":
+            pending = [
+                link["external_id"] for link in repository.list_links(
+                    org_id, revision["environment_id"], revision["revision_id"])
+                if link["link_type"] == "change" and
+                platform_store.get_change(link["external_id"]).workflow_state not in ROLLBACK_CHANGE_STATES
+            ]
+            if pending and change_id not in pending:
+                return [{"revision": revision, "model_unchanged": True, "pending_change_ids": pending}]
             parent_revision_id = str(revision.get("parent_revision_id") or "").strip()
             if not parent_revision_id:
                 raise NetworkModelError("the active change revision has no rollback parent")
@@ -505,6 +543,40 @@ def rollback_change_candidates(
         else:
             raise NetworkModelError(f"linked Network Model candidate is {status}, not rollback-safe")
     return restored
+
+
+def reconcile_intent(store: PlatformStore) -> None:
+    """Finish interrupted checkpoints, never dispatch work or resume halted rollouts."""
+    repo = NetworkModelRepository(store)
+    with store._connect() as conn:
+        candidates = conn.execute(
+            "SELECT l.org_id, l.external_id, r.status FROM network_model_links l "
+            "JOIN network_model_revisions r ON r.org_id=l.org_id AND r.environment_id=l.environment_id "
+            "AND r.revision_id=l.revision_id JOIN changes c ON c.id=l.external_id AND c.org_id=l.org_id "
+            "WHERE l.link_type='change' AND c.status='completed' AND "
+            "((r.status='approved' AND c.workflow_state IN ('verified','rollback_available')) "
+            "OR (r.status='active' AND c.workflow_state='rolled_back'))"
+        ).fetchall()
+    seen = set()
+    for row in candidates:
+        cid = row["external_id"]
+        try:
+            stamp = consent(store, cid)
+            if not stamp or stamp["digest"] in seen:
+                continue
+            seen.add(stamp["digest"])
+            restore = row["status"] == "active"
+            if not restore and stamp["rollout_id"]:
+                if store.get_rollout(stamp["rollout_id"])["status"] != "completed":
+                    continue
+            elif not restore and store.get_change(cid).workflow_state != "verified":
+                continue
+            checkpoint = rollback_change_candidates if restore else activate_change_candidates
+            checkpoint(repo, store, org_id=row["org_id"], change_id=cid, actor="restart-reconciliation",
+                       git_root=store.paths.git_workspace)
+        except (ValueError, KeyError, OSError) as exc:
+            logging.getLogger(__name__).warning("Baseline unchanged during recovery for %s: %s",
+                                                cid, type(exc).__name__)
 
 
 def create_candidate_from_change(
@@ -552,7 +624,8 @@ def create_candidate_from_change(
         revision_id,
         link_type="change",
         external_id=change_id,
-        metadata={"workflow_state": change.workflow_state},
+        metadata={"workflow_state": change.workflow_state, "intent_hash": intent_hash(change),
+                  "device_id": change.device_id},
     )
     return created
 
@@ -640,7 +713,9 @@ def _linked_change_evidence(
         if change.org_id != org_id:
             raise NetworkModelError("linked change belongs to a different organization")
         evidence.append({"change_id": change.id, "workflow_state": change.workflow_state, "status": change.status})
-    if links and any(item["workflow_state"] not in accepted_states for item in evidence):
+    if links and any(item["workflow_state"] not in accepted_states and not (
+            (consent(platform_store, item["change_id"]) or {}).get("rollout_id")
+            and item["workflow_state"] == "rollback_available") for item in evidence):
         raise NetworkModelError("all linked changes must have fresh successful verification before model activation")
     return evidence
 
@@ -698,6 +773,10 @@ def activate_verified_revision(
         revision_id=revision_id,
         accepted_states=VERIFIED_CHANGE_STATES,
     )
+    ids = [item["change_id"] for item in evidence]
+    if reviewed_source == "netcode_change" and not ids:
+        raise NetworkModelError("A change requires linked operation receipts.")
+    permanence = checked_decision(platform_store, revision, ids) if ids else None
     if not evidence and not (initial_baseline and current is None) and not reviewed_update_allowed:
         raise NetworkModelError("activation requires verified linked changes or an explicit first baseline review")
     verification = {
@@ -714,6 +793,7 @@ def activate_verified_revision(
         "approved_source": _dict(revision.get("source")),
         "approval": _dict(revision.get("approval")),
         "changes": evidence,
+        **({"permanence": permanence, "previous_revision_id": revision["parent_revision_id"]} if permanence else {}),
     }
     if reviewed_update_allowed and current is not None:
         parent_model = current["model"]
@@ -740,15 +820,10 @@ def activate_verified_revision(
         org_id,
         environment_id,
         revision_id,
-        expected_current_revision_id=(expected_current_revision_id if reviewed_update_allowed else None),
-    )
-    repository.link_revision(
-        org_id,
-        environment_id,
-        revision_id,
-        link_type="git_verification",
-        external_id=str(checkpoint["commit"]),
-        metadata=verification,
+        expected_current_revision_id=(revision["parent_revision_id"] if permanence else
+                                      expected_current_revision_id if reviewed_update_allowed else None),
+        audit=("git_verification", str(checkpoint["commit"]), verification),
+        check=(lambda: checked_decision(platform_store, revision, ids) == permanence) if permanence else None,
     )
     return {"revision": active, "verification": verification, "git": checkpoint}
 
@@ -783,7 +858,11 @@ def rollback_active_revision(
     )
     if not any(str(item.get("revision_id") or "") == current["revision_id"] for item in linked):
         raise NetworkModelError("rollback change is not linked to the currently active model revision")
+    ids = [link["external_id"] for link in repository.list_links(org_id, environment_id, current["revision_id"])
+           if link["link_type"] == "change"]
+    permanence = checked_decision(platform_store, current, ids, restoring=True)
     verification = {
+        "permanence": permanence,
         "schema": "rezonance.network-model-rollback.v1",
         "rolled_back_by": actor,
         "rolled_back_at": utc_now(),
@@ -806,14 +885,9 @@ def rollback_active_revision(
     if not checkpoint.get("ok") or not checkpoint.get("commit"):
         raise NetworkModelError(str(checkpoint.get("message") or "Git rollback checkpoint failed"))
     restored = repository.activate_revision(
-        org_id, environment_id, target_revision_id, allow_superseded=True
-    )
-    repository.link_revision(
-        org_id,
-        environment_id,
-        target_revision_id,
-        link_type="rollback_change",
-        external_id=rollback_change_id,
-        metadata=verification,
+        org_id, environment_id, target_revision_id, allow_superseded=True,
+        expected_current_revision_id=current["revision_id"],
+        audit=("rollback_change", rollback_change_id, verification),
+        check=lambda: checked_decision(platform_store, current, ids, restoring=True) == permanence,
     )
     return {"revision": restored, "verification": verification, "git": checkpoint}

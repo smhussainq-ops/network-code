@@ -25,7 +25,8 @@ from netcode.entitlements import require_production_writes
 from netcode.lab import _validated_custom_config_state, _validated_ntp_state, run_arista_end_to_end, run_lab_action
 from netcode.intent_utils import rollback_config, verification_hint
 from netcode.models import load_intent, load_intent_data
-from netcode.network_model import NetworkModelError, revision_content_sha256
+from netcode.network_model import NetworkModelError
+from netcode.intent_permanence import consent, plan_digest, require_current
 from netcode.network_model_lifecycle import (
     assert_change_model_rollback_is_current,
     rollback_change_candidates,
@@ -179,7 +180,7 @@ class JobRunner:
                 candidate = repository.get_revision(change.org_id, model["environment_id"],
                                                     model["candidate_revision_id"])
                 # The approval itself is recorded later; it is not part of the candidate diff.
-                model_digest = revision_content_sha256({**candidate, "approval": None})
+                model_digest = plan_digest(candidate)
         digest = _digest({
             "organization": change.org_id, "change": change.id, "device": change.device_id,
             "design": model_digest,
@@ -272,6 +273,11 @@ class JobRunner:
         if change.org_id != org_id:
             raise ValueError("Change does not belong to the requesting organization")
         governed = change.source == "rez_rca" or self.store.rez_proposal(change.id) is not None
+        if action in {"apply", "rollback"} and consent(self.store, change.id):
+            if str(intent_path) != change.intent_path or device_id != change.device_id:
+                raise ValueError("Use the target and plan from the permanent approval.")
+            if action == "apply":
+                require_current(self.store, change)
         if governed and (str(intent_path) != change.intent_path or device_id != change.device_id):
             raise ValueError("Use the exact draft and device from the reviewed change.")
         if action in {"apply", "rollback"}:

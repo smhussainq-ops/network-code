@@ -151,8 +151,10 @@ from netcode.network_model_compiler import (
     to_rez_network_design,
 )
 from netcode.network_model_reconcile import reconcile_revision
+from netcode.intent_permanence import consent, decision, preview, require_current
 from netcode.network_model_lifecycle import (
     activate_change_candidates,
+    reconcile_intent,
     activate_verified_revision,
     approve_change_candidates,
     approve_with_git,
@@ -367,6 +369,8 @@ class FleetRetryRequest(BaseModel):
 
 
 class ApproveRequest(BaseModel):
+    permanence: str = "temporary"
+    expected_model_digest: str | None = None
     expected_intent_digest: str | None = None
     approved_by: str = ""  # used when auth is off; with auth on the principal is the approver
     operator_ack: bool = False
@@ -603,6 +607,7 @@ def _startup() -> None:
         reconcile_rollouts_on_startup(paths())
     except Exception:  # noqa: BLE001 — reconciliation must never block startup
         pass
+    reconcile_intent(store)
     # Continuous drift watch (env-driven; 0/unset = off). UI can change it later.
     try:
         minutes = int(os.environ.get("NETCODE_DRIFT_WATCH_MINUTES", "0") or "0")
@@ -6500,6 +6505,17 @@ def _persist_intent_verification(
     prior_state = change.workflow_state
     prior_status = change.status
     result = dict(change.result or {})
+    try:
+        stamp = consent(store, change.id)
+        if stamp:
+            if passed and change.workflow_state not in {"rollback_available", "verified", "completed"}:
+                raise NetworkModelError("Verify only the applied change.")
+            head = NetworkModelRepository(store).active_revision_summary(change.org_id, stamp["environment_id"])
+            require_current(store, change, restoring=bool(head and head["revision_id"] == stamp["revision_id"]))
+            verification = {**verification, "intent_digest": stamp["digest"], "apply_job_id": change.last_job_id,
+                            "ok": passed and verification.get("ok") is True}
+    except (KeyError, ValueError) as exc:
+        return {"ok": False, "error": str(exc), "linked_revisions": []}
     result["verify_proof"] = verification
     next_state = "verified" if passed else change.workflow_state
     store.update_change(
@@ -6594,6 +6610,13 @@ def api_verify_intent(request: IntentPathRequest, http_request: Request) -> dict
     bound = None
     if request.change_id:
         store = PlatformStore(p)
+        if consent(store, request.change_id):
+            scoped = store.get_change(request.change_id)
+            if (scoped.org_id != _request_principal(http_request).org_id or scoped.device_id != request.device_id
+                    or scoped.intent_path != request.intent_path
+                    or scoped.workflow_state not in {"rollback_available", "verified", "completed"}):
+                # Safety: conflict, never verify a different device or stale operation.
+                raise HTTPException(status_code=409, detail="Verify the exact applied device and plan.")
         if store.rez_proposal(request.change_id):
             change = store.get_change(request.change_id)
             if change.org_id != _request_principal(http_request).org_id:
@@ -6615,6 +6638,9 @@ def api_verify_intent(request: IntentPathRequest, http_request: Request) -> dict
         }
         result = _runner_read(p, "verify", payload, _request_principal(http_request).org_id,
                               **({"target_runner_id": bound.claimed_by} if bound else {}))
+        if request.change_id and consent(store, request.change_id) and result.get("device_id") != request.device_id:
+            # Safety: mismatched reads are not proof.
+            raise HTTPException(status_code=409, detail="Verification device mismatch.")
         if bound and (store.get_change(change.id) != change or (result.get("ok") and (
                 result.get("_runner_id") != bound.claimed_by or result.get("device_id") != change.device_id))):
             raise HTTPException(status_code=409, detail="Verification no longer matches this apply.")
@@ -6622,6 +6648,10 @@ def api_verify_intent(request: IntentPathRequest, http_request: Request) -> dict
         if bound:
             verification.update(review_digest=digest, apply_job_id=change.last_job_id, read_job_id=result.get("_job_id"))
         verification.setdefault("ok", result.get("ok"))
+        if result.get("quarantined"):
+            verification["quarantined"] = True
+        if request.change_id and consent(store, request.change_id):
+            verification["read_job_id"] = result.get("_job_id")
         model_lifecycle = _persist_intent_verification(
             PlatformStore(p),
             change_id=request.change_id,
@@ -6812,6 +6842,8 @@ def api_fleet_rollout_create(request: FleetRolloutRequest, http_request: Request
                 "parent_revision_id": model_revision_id,
                 "candidate_revision_id": candidate["revision_id"] if candidate else "",
             }
+            rollout["intent_review"] = preview(PlatformStore(paths()), principal.org_id,
+                                               [t["change_id"] for t in targets], rollout["id"])
         return rollout
     except (NetworkModelError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -7056,9 +7088,6 @@ def api_change_approve(change_id: str, request: ApproveRequest, http_request: Re
         raise HTTPException(status_code=404, detail=f"Unknown change {change_id}") from exc
     if change.org_id != principal.org_id:
         raise HTTPException(status_code=404, detail=f"Unknown change {change_id}")
-    if change.workflow_state != "dry_run_passed":
-        raise HTTPException(status_code=400,
-                            detail=f"Only a dry-run-proven change can be approved (state: {change.workflow_state}).")
     approval_mode = _approval_policy(principal.org_id)
     approver = _approver_identity(
         principal,
@@ -7068,6 +7097,17 @@ def api_change_approve(change_id: str, request: ApproveRequest, http_request: Re
         approval_mode=approval_mode,
         operator_ack=request.operator_ack,
     )
+    if change.workflow_state != "dry_run_passed":
+        receipt = store.review_receipt(change_id)
+        stamp = receipt.get("intent_decision") or {}
+        if (change.workflow_state == "approved" and request.permanence == "permanent"
+                and request.expected_model_digest and stamp.get("digest") == request.expected_model_digest
+                and receipt.get("review_digest") == request.expected_intent_digest
+                and stamp.get("reviewer") == approver and stamp.get("reviewer_id") == principal.user_id):
+            return {"ok": True, "already_approved": True, "change": record_to_dict(change),
+                    "network_model": {"approved_revisions": [stamp["revision_id"]]}}
+        # Safety: only the current dry run may be approved.
+        raise HTTPException(status_code=400, detail=f"Only a dry-run-proven change can be approved (state: {change.workflow_state}).")
     operator_self_approval = _operator_self_approval(
         principal,
         change.requested_by,
@@ -7086,13 +7126,14 @@ def api_change_approve(change_id: str, request: ApproveRequest, http_request: Re
         reviewed = (change, proof, digest)
         receipt = {"review_digest": digest, "dry_run_job_id": proof.id}
     try:
-        model_approvals = approve_change_candidates(
-            NetworkModelRepository(store),
-            org_id=principal.org_id,
-            change_id=change_id,
-            approved_by=approver,
-            git_root=p.git_workspace,
-        )
+        receipt.update(decision(store, principal.org_id, [change_id], "", approver, principal.user_id,
+                                request.permanence, request.expected_model_digest))
+        model_approvals = []
+        if request.permanence == "permanent":
+            model_approvals = approve_change_candidates(
+                NetworkModelRepository(store), org_id=principal.org_id, change_id=change_id,
+                approved_by=approver, git_root=p.git_workspace,
+            )
     except (KeyError, NetworkModelError, ValueError) as exc:
         raise HTTPException(
             status_code=409,
@@ -7494,25 +7535,12 @@ def api_fleet_rollout_approve(rollout_id: str, request: ApproveRequest, http_req
         operator_ack=request.operator_ack,
     )
     try:
-        store = PlatformStore(paths())
-        target_change_ids = {
-            str(target.get("change_id") or "")
-            for wave in rollout.get("waves", [])
-            for target in wave.get("targets", [])
-            if isinstance(target, dict) and target.get("change_id")
-        }
-        for change_id in sorted(target_change_ids):
-            approve_change_candidates(
-                NetworkModelRepository(store),
-                org_id=principal.org_id,
-                change_id=change_id,
-                approved_by=approver,
-                git_root=paths().git_workspace,
-            )
         return approve_rollout(
             paths(),
             rollout_id,
             approver,
+            permanence=request.permanence,
+            expected_model_digest=request.expected_model_digest,
             approval_mode=approval_mode,
             operator_ack=request.operator_ack,
             approved_by_user_id=principal.user_id,
@@ -8574,6 +8602,7 @@ def api_change_record(change_id: str, request: Request) -> dict[str, object]:
         except (ValueError, KeyError, OSError, TypeError):
             pass  # Keep evidence inspectable, but never issue a review for a changed plan.
     return {
+        "intent_review": preview(store, change.org_id, [change_id]),
         "review_required": review_required,
         "review_digest": review_digest,
         "review_checks": review_checks,

@@ -1057,6 +1057,15 @@ class PlatformStore:
         with self._connect() as conn:
             return self._review_receipt(conn, change_id)
 
+    def last_action(self, change_id: str, action: str) -> WorkflowEventRecord | None:
+        with self._connect() as conn:
+            # Resource: fetch only the newest receipt for this specific action.
+            row = conn.execute(
+                "SELECT * FROM workflow_events WHERE change_id = ? AND action = ? "
+                "ORDER BY created_at DESC, id DESC LIMIT 1", (change_id, action),
+            ).fetchone()
+        return self._workflow_event(row) if row else None
+
     def rez_outcomes(self, org: str, user: str, environment: str, runner: str, devices: list[str]) -> list[dict]:
         """Project reviewed events, never the mutable change summary or a runner-supplied history."""
         if not all((org, user, environment, runner, devices)):
@@ -1244,6 +1253,13 @@ class PlatformStore:
                 if self.engine == "sqlite":
                     conn.execute("BEGIN IMMEDIATE")
                 self._check_revision(conn, change_id, *reviewed, action)
+            if action == "approve" and evidence and "permanence" in evidence and not evidence.get("rollout_id"):
+                accepted = conn.execute(
+                    "UPDATE changes SET workflow_state = ? WHERE id = ? AND workflow_state = ?",
+                    (to_state, change_id, from_state),
+                )
+                if not accepted.rowcount:
+                    raise ValueError("Approval was already consumed.")
             conn.execute(
                 """
                 INSERT INTO workflow_events
@@ -3280,15 +3296,26 @@ class PlatformStore:
             conn.execute(f"UPDATE rollouts SET {', '.join(sets)} WHERE {where}", tuple(params))
         return self.get_rollout(rollout_id)
 
-    def approve_rollout(self, rollout_id: str, approved_by: str) -> dict[str, Any]:
+    def approve_rollout(self, rollout_id: str, approved_by: str, *, receipts=()) -> dict[str, Any]:
         """Compare-and-set approval: only a planned, not-yet-approved rollout."""
         now = utc_now()
         with self._connect() as conn:
-            conn.execute(
+            accepted = conn.execute(
                 "UPDATE rollouts SET approved_by = ?, approved_at = ?, updated_at = ? "
                 "WHERE id = ? AND status = 'planned' AND approved_by IS NULL",
                 (approved_by, now, now, rollout_id),
             )
+            if not accepted.rowcount:
+                raise ValueError("Rollout changed or was already approved.")
+            # The fleet decision and every device receipt must survive a restart together.
+            for change, message, receipt in receipts:
+                conn.execute(
+                    "INSERT INTO workflow_events "
+                    "(id, change_id, action, from_state, to_state, message, created_at, evidence_json) "
+                    "VALUES (?, ?, 'approve', ?, ?, ?, ?, ?)",
+                    (str(uuid.uuid4()), change.id, change.workflow_state, change.workflow_state,
+                     message, now, json.dumps(receipt)),
+                )
         return self.get_rollout(rollout_id)
 
     def cancel_queued_jobs_for_change(self, change_id: str, reason: str) -> int:
